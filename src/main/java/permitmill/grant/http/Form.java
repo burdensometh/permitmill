@@ -66,6 +66,10 @@ final class Form {
         return value;
     }
 
+    String optional(String name) {
+        return entries.getOrDefault(name, "");
+    }
+
     long number(String name, long min, long max) {
         return parseNumber(required(name), name, min, max);
     }

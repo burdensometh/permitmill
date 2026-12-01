@@ -51,6 +51,7 @@ final class TransactionShape {
             case Event.Capacity ignored -> Batch.Operation.CAPACITY;
             case Event.Quota ignored -> Batch.Operation.QUOTA;
             case Event.Submit ignored -> Batch.Operation.SUBMIT;
+            case Event.Cancel ignored -> Batch.Operation.CANCEL;
             case Event.Claim ignored -> Batch.Operation.CLAIM;
             case Event.Renew ignored -> Batch.Operation.RENEW;
             case Event.EndLease ignored -> Batch.Operation.RELEASE;

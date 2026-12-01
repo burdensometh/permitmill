@@ -10,6 +10,7 @@ import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
 import permitmill.lease.Receipt;
 import permitmill.lease.Revocation;
+import permitmill.queue.Cancellation;
 import permitmill.queue.Ticket;
 import permitmill.queue.WaitingRoom;
 import permitmill.worker.Attempt;
@@ -133,6 +134,32 @@ public final class Authority implements AutoCloseable {
             long term = tx.state.leases.nextTerm();
             tx.add(new Event.Claim(id, term, Math.addExact(tx.time, ticket.duration())));
             return tx.view(id);
+        });
+    }
+
+    public synchronized Cancellation cancel(String tenant, long id, String key, String reason) throws IOException {
+        Ticket.checkIdentifier(key);
+        Ticket.checkReason(reason);
+        String note = reason == null ? "" : reason;
+        return transact(Operation.CANCEL, tx -> {
+            Ticket ticket = tx.ownedTicket(tenant, id);
+            Cancellation previous = tx.state.queue.cancellation(id);
+            if (previous != null) {
+                if (!previous.key().equals(key)) {
+                    throw ApiFailure.conflict("request is already cancelled under a different key");
+                }
+                if (!previous.reason().equals(note)) {
+                    throw ApiFailure.conflict("cancellation key was already used with a different reason");
+                }
+                return previous;
+            }
+            if (ticket.stage() != Ticket.Stage.WAITING) {
+                throw ApiFailure.conflict(ticket.stage() == Ticket.Stage.OFFERED
+                    ? "request already has an offer and cannot be cancelled" : "request is no longer waiting");
+            }
+            tx.add(new Event.Cancel(id, key, note));
+            tx.schedule();
+            return tx.state.queue.cancellation(id);
         });
     }
 

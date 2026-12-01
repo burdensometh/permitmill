@@ -6,7 +6,8 @@ import permitmill.queue.Ticket;
 import permitmill.worker.Attempt;
 
 public sealed interface Event permits Event.Capacity, Event.Submit, Event.Reserve, Event.Claim,
-        Event.DropOffer, Event.Renew, Event.EndLease, Event.StartWork, Event.FinishWork, Event.Quota, Event.Revoke {
+        Event.DropOffer, Event.Renew, Event.EndLease, Event.StartWork, Event.FinishWork, Event.Quota, Event.Revoke,
+        Event.Cancel {
     record Capacity(String resource, long quantity) implements Event {
     }
 
@@ -23,6 +24,9 @@ public sealed interface Event permits Event.Capacity, Event.Submit, Event.Reserv
     }
 
     record DropOffer(long ticket) implements Event {
+    }
+
+    record Cancel(long ticket, String key, String reason) implements Event {
     }
 
     record Renew(long term, String key, long extension, long expiresAt) implements Event {

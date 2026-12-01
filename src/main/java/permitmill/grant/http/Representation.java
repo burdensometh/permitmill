@@ -7,6 +7,7 @@ import permitmill.journal.Journal;
 import permitmill.lease.Lease;
 import permitmill.lease.Receipt;
 import permitmill.lease.Revocation;
+import permitmill.queue.Cancellation;
 import permitmill.worker.Attempt;
 
 import java.util.Map;
@@ -61,6 +62,11 @@ public final class Representation {
         return object("lease", lease(proof.lease()), "heldUnits", proof.held().amounts(),
             "attempt", attempt(proof.attempt()), "effectiveAt", proof.effectiveAt(),
             "journalSequence", proof.journalSequence());
+    }
+
+    public static Map<String, Object> cancellation(Cancellation receipt) {
+        return object("request", receipt.ticket(), "key", receipt.key(), "reason", receipt.reason(),
+            "effectiveAt", receipt.effectiveAt(), "outcome", "CANCELLED");
     }
 
     public static Map<String, Object> revocation(Revocation receipt) {

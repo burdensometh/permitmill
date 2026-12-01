@@ -5,6 +5,7 @@ import permitmill.journal.Batch;
 import permitmill.journal.Event;
 import permitmill.lease.Lease;
 import permitmill.lease.LeaseTable;
+import permitmill.queue.Cancellation;
 import permitmill.queue.Ticket;
 import permitmill.queue.WaitingRoom;
 import permitmill.worker.ActionTable;
@@ -70,6 +71,10 @@ final class AuthorityState {
                 leases.claim(ticket, claim.term(), time, claim.expiresAt());
             }
             case Event.DropOffer drop -> offers.expire(drop.ticket(), time, queue, ledger);
+            case Event.Cancel cancel -> {
+                require(operation == Batch.Operation.CANCEL, "cancel operation mismatch");
+                queue.cancel(new Cancellation(cancel.ticket(), cancel.key(), cancel.reason(), time));
+            }
             case Event.Renew renewal -> {
                 require(operation == Batch.Operation.RENEW, "renew operation mismatch");
                 leases.renew(renewal.term(), renewal.key(), renewal.extension(), renewal.expiresAt(), time);
@@ -142,7 +147,9 @@ final class AuthorityState {
         }
         for (var ticket : queue.all().values()) {
             require((ticket.stage() == Ticket.Stage.OFFERED) == (offers.get(ticket.id()) != null)
-                && (ticket.stage() == Ticket.Stage.CLAIMED) == claimed.containsKey(ticket.id()), "ticket has no matching offer or lease");
+                && (ticket.stage() == Ticket.Stage.CLAIMED) == claimed.containsKey(ticket.id())
+                && (ticket.stage() == Ticket.Stage.CANCELLED) == (queue.cancellation(ticket.id()) != null),
+                "ticket has no matching offer or lease");
         }
         ledger.verify(reservations);
         require(queue.nextEligible(ledger) == null, "eligible waiting ticket was never offered");

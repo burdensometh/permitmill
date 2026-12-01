@@ -9,7 +9,7 @@ import java.util.regex.Pattern;
 public record Ticket(long id, String tenant, String key, Units requested, int priority,
                      long duration, long enqueuedAt, Stage stage) {
     public enum Stage {
-        WAITING, OFFERED, CLAIMED, OFFER_EXPIRED
+        WAITING, OFFERED, CLAIMED, OFFER_EXPIRED, CANCELLED
     }
 
     public static final long MIN_DURATION = 1;
@@ -17,6 +17,7 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
     public static final int LOWEST_PRIORITY = -100;
     public static final int HIGHEST_PRIORITY = 100;
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
+    private static final Pattern REASON = Pattern.compile("[A-Za-z0-9 .,!?_:/-]{1,120}");
 
     public record RequestKey(String tenant, String key) {
         public RequestKey {
@@ -50,6 +51,12 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
         }
     }
 
+    public static void checkReason(String reason) {
+        if (reason != null && !reason.isEmpty() && !REASON.matcher(reason).matches()) {
+            throw new IllegalArgumentException("invalid cancellation reason");
+        }
+    }
+
     public RequestKey requestKey() {
         return new RequestKey(tenant, key);
     }
@@ -60,9 +67,9 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
 
     public Ticket changeStage(Stage next) {
         boolean allowed = switch (stage) {
-            case WAITING -> next == Stage.OFFERED;
+            case WAITING -> next == Stage.OFFERED || next == Stage.CANCELLED;
             case OFFERED -> next == Stage.CLAIMED || next == Stage.OFFER_EXPIRED;
-            case CLAIMED, OFFER_EXPIRED -> false;
+            case CLAIMED, OFFER_EXPIRED, CANCELLED -> false;
         };
         if (!allowed) {
             throw new IllegalStateException("invalid ticket transition from " + stage + " to " + next);

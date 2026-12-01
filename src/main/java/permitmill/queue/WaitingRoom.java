@@ -15,16 +15,19 @@ public final class WaitingRoom {
 
     private final LinkedHashMap<Long, Ticket> tickets;
     private final LinkedHashMap<Ticket.RequestKey, Long> keys;
+    private final LinkedHashMap<Long, Cancellation> cancellations;
     private long highId;
 
     public WaitingRoom() {
         tickets = new LinkedHashMap<>();
         keys = new LinkedHashMap<>();
+        cancellations = new LinkedHashMap<>();
     }
 
     private WaitingRoom(WaitingRoom previous) {
         tickets = new LinkedHashMap<>(previous.tickets);
         keys = new LinkedHashMap<>(previous.keys);
+        cancellations = new LinkedHashMap<>(previous.cancellations);
         highId = previous.highId;
     }
 
@@ -63,6 +66,18 @@ public final class WaitingRoom {
 
     public void transition(long id, Ticket.Stage stage) {
         tickets.put(id, require(id).changeStage(stage));
+    }
+
+    public Cancellation cancellation(long id) {
+        return cancellations.get(id);
+    }
+
+    public void cancel(Cancellation cancellation) {
+        Ticket ticket = require(cancellation.ticket());
+        if (ticket.stage() != Ticket.Stage.WAITING || cancellations.putIfAbsent(ticket.id(), cancellation) != null) {
+            throw new IllegalStateException("only a waiting ticket can be cancelled once");
+        }
+        transition(ticket.id(), Ticket.Stage.CANCELLED);
     }
 
     public List<Ticket> waiting() {

@@ -140,7 +140,7 @@ class Running:
         with response:
             data = json.load(response)
             if response.status != expected:
-                raise AssertionError(f"{request.method} {path}: HTTP {response.status}, expected {expected}, body {data}")
+                raise AssertionError(f"{request.get_method()} {path}: HTTP {response.status}, expected {expected}, body {data}")
             return data
 
     def cli(self, role, path):

@@ -32,6 +32,7 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | POST | `/v1/requests` | `key`, `units`, `duration`, optional `priority` | Request and any current offer |
 | GET | `/v1/requests/{id}` | | Current request, offer, lease and attempt |
 | POST | `/v1/requests/{id}/claim` | | Issued term, or the same term on retry |
+| POST | `/v1/requests/{id}/cancel` | `key`, optional `reason` | Durable cancellation receipt for a waiting request |
 | GET | `/v1/leases/{term}` | | Lease and terminal outcome |
 | GET | `/v1/leases/{term}/proof` | | Ledger-verified held units, term and observed journal sequence |
 | POST | `/v1/leases/{term}/renew` | `key`, `extension` | Durable renewal receipt |
@@ -44,6 +45,8 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases and attempts |
 
 A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
+
+A client may cancel a request only while it is still waiting: no offer is dropped and no held unit is released. A ticket that already holds an offer follows the normal claim or expiry path, and cancellation of it is rejected. When a cancel and a grant race for the same ticket, the first durable transaction wins; the loser observes the resulting stage. The cancellation key is idempotent per ticket and replays the stored receipt, including different-parameter conflicts. A cancelled ticket stays readable for review after reopen and is never offered again, even if capacity later grows.
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
 

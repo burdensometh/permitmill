@@ -62,9 +62,32 @@ def scenarios(jar, directory):
             proof = service.request("beta", f"/v1/leases/{to_revoke['term']}/proof")
             assert proof["heldUnits"] == {} and proof["lease"]["outcome"] == "REVOKED"
             assert service.action("beta", attempt["id"])["outcome"] == "FENCED"
+            blocker = service.submit("alpha", "blocker", "cpu=1")
+            assert blocker["stage"] == "OFFERED"
+            queued = service.submit("beta", "abandon", "cpu=1")
+            assert queued["stage"] == "WAITING"
+            cancel_path = f"/v1/requests/{queued['id']}/cancel"
+            cancel_form = {"key": "give-up", "reason": "client abandoned"}
+            assert service.request("alpha", cancel_path, cancel_form, expected=404)
+            service.request("beta", cancel_path, method="GET", expected=405)
+            cancelled = service.request("beta", cancel_path, cancel_form, method="POST")
+            assert cancelled["outcome"] == "CANCELLED"
+            assert service.request("beta", cancel_path, cancel_form, method="POST") == cancelled
+            service.request("beta", cancel_path, {**cancel_form, "reason": "different"}, method="POST", expected=409)
+            service.request("beta", f"/v1/requests/{queued['id']}/claim", method="POST", expected=409)
+            assert service.view("beta", queued["id"])["stage"] == "CANCELLED"
+            another = service.submit("beta", "abandon-keyonly", "cpu=1")
+            assert another["stage"] == "WAITING"
+            keyonly = service.request("beta", f"/v1/requests/{another['id']}/cancel", {"key": "key-only"}, method="POST")
+            assert keyonly["outcome"] == "CANCELLED" and keyonly["reason"] == ""
         assert fixture.verify("http-replay")["attempts"][-1]["outcome"] == "FENCED"
         with fixture.open("http-reopen", clock=600) as service:
             assert service.request("admin", "/v1/admin/revoke", revocation) == revoked
+            assert service.request("beta", cancel_path, cancel_form, method="POST") == cancelled
+            assert service.view("beta", queued["id"])["stage"] == "CANCELLED"
+            service.capacity("cpu", 3)
+            assert service.view("beta", queued["id"])["stage"] == "CANCELLED"
+            assert service.claim("alpha", blocker["id"]) is not None
     print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation and audited occupancy")
 
 

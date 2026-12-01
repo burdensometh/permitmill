@@ -35,6 +35,8 @@ public final class AuthorityTest {
         run("release receipts survive reopens", AuthorityTest::receipts);
         run("absolute expiry, renew key and term fencing", AuthorityTest::expiry);
         run("offer expiry hands off exactly once", AuthorityTest::offerExpiry);
+        run("cancel removes only waiting tickets and replays durably", AuthorityTest::cancellation);
+        run("cancel and grant settle the same ticket in one order", AuthorityTest::cancelRace);
         run("lease expiry during capacity update obeys new limit", AuthorityTest::expiryOnShrink);
         run("worker authorization, outcome and replay", AuthorityTest::worker);
         run("active work interrupted by reopen", AuthorityTest::interrupted);
@@ -206,8 +208,65 @@ public final class AuthorityTest {
         }
     }
 
-    private static void expiryOnShrink(Path file) throws Exception {
-        var clock = new FixtureClock(10);
+    private static void cancellation(Path file) throws Exception {
+        var clock = new FixtureClock(30);
+        permitmill.queue.Cancellation saved;
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            request(authority, "a", "held", "cpu=1", 0, 100);
+            var waiting = request(authority, "b", "waiting", "cpu=1", 0, 100);
+            equal(Ticket.Stage.WAITING, waiting.ticket().stage());
+            saved = authority.cancel("b", waiting.ticket().id(), "give-up", "client abandoned");
+            equal(saved, authority.cancel("b", waiting.ticket().id(), "give-up", "client abandoned"));
+            rejects(ApiFailure.class, () -> authority.cancel("b", waiting.ticket().id(), "give-up", "other"));
+            rejects(ApiFailure.class, () -> authority.cancel("b", waiting.ticket().id(), "other", "client abandoned"));
+            rejects(ApiFailure.class, () -> authority.cancel("a", waiting.ticket().id(), "theirs", "not mine"));
+            rejects(ApiFailure.class, () -> authority.claim("b", waiting.ticket().id()));
+            equal(Ticket.Stage.CANCELLED, authority.request("b", waiting.ticket().id()).ticket().stage());
+            rejects(ApiFailure.class, () -> authority.cancel("a", 1, "offered", "already offered"));
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+            authority.capacity("cpu", 2);
+            equal(Ticket.Stage.CANCELLED, authority.request("b", waiting.ticket().id()).ticket().stage());
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+        }
+        try (var again = open(file, clock)) {
+            equal(saved, again.cancel("b", 2, "give-up", "client abandoned"));
+            equal(Ticket.Stage.CANCELLED, again.request("b", 2).ticket().stage());
+            equal(Ticket.Stage.OFFERED, again.request("a", 1).ticket().stage());
+            again.capacity("cpu", 3);
+            equal(Ticket.Stage.CANCELLED, again.request("b", 2).ticket().stage());
+            equal(List.of(), again.audit().waiting());
+            equal(1L, again.audit().inventory().get("cpu").occupied());
+        }
+        equal(List.of(), Authority.inspect(file).waiting());
+    }
+
+    private static void cancelRace(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(40))) {
+            authority.capacity("cpu", 0);
+            request(authority, "a", "first", "cpu=1", 0, 100);
+            request(authority, "b", "second", "cpu=1", 0, 100);
+            authority.capacity("cpu", 1);
+            equal(Ticket.Stage.OFFERED, authority.request("a", 1).ticket().stage());
+            rejects(ApiFailure.class, () -> authority.cancel("a", 1, "late", "offer won"));
+            var late = authority.cancel("b", 2, "late", "waiting only");
+            equal(Ticket.Stage.CANCELLED, authority.request("b", 2).ticket().stage());
+            equal(late, authority.cancel("b", 2, "late", "waiting only"));
+            authority.capacity("cpu", 0);
+            authority.capacity("cpu", 1);
+            equal(late, authority.cancel("b", 2, "late", "waiting only"));
+            equal(Ticket.Stage.CANCELLED, authority.request("b", 2).ticket().stage());
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+            equal(1, authority.audit().offers().size());
+            var keyless = request(authority, "a", "no-reason", "cpu=1", 0, 100);
+            equal(Ticket.Stage.WAITING, keyless.ticket().stage());
+            var receipt = authority.cancel("a", keyless.ticket().id(), "only-key", null);
+            equal(receipt, authority.cancel("a", keyless.ticket().id(), "only-key", ""));
+            equal("", receipt.reason());
+        }
+    }
+
+    private static void expiryOnShrink(Path file) throws Exception {        var clock = new FixtureClock(10);
         try (var authority = open(file, clock)) {
             authority.capacity("cpu", 1);
             request(authority, "a", "short", "cpu=1", 0, 5);

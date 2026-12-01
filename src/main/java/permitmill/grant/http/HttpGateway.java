@@ -33,6 +33,7 @@ public final class HttpGateway implements AutoCloseable {
     private static final Set<String> CAPACITY = Set.of("resource", "quantity");
     private static final Set<String> QUOTA = Set.of("tenant", "resource", "limit");
     private static final Set<String> REVOKE = Set.of("term", "key", "reason");
+    private static final Set<String> CANCEL = Set.of("key", "reason");
     private static final Set<String> CLOCK = Set.of("millis");
 
     private final HttpServer http;
@@ -149,6 +150,12 @@ public final class HttpGateway implements AutoCloseable {
                 throw new IllegalArgumentException("claim has no request body");
             }
             return ok(Representation.request(authority.claim(tenant, id)));
+        }
+        if (path.length == 5 && path[4].equals("cancel")) {
+            method(exchange, "POST");
+            Form form = Form.read(exchange, CANCEL);
+            return ok(Representation.cancellation(authority.cancel(tenant, id,
+                form.required("key"), form.optional("reason"))));
         }
         throw notFound();
     }

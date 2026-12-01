@@ -47,6 +47,8 @@ A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers highe
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
 
+Each transaction builds on a shared snapshot, so the work it does is bounded by the change it makes and the terms due at its time, not by the length of settled history. Releasing one lease or sweeping expiry touches the changed term, the active deadline index and the due prefix; ended terms are never rescanned. A request that already returned a release receipt replays it on the same key, and the first release after a reopen follows the same cost and inventory path as a warm one.
+
 The only worker action is a fixed Java subprocess that returns the SHA-256 digest of the attempt identifier and input. An accepted result settles the lease and frees the capacity in the same durable transaction. An expired, released or administratively revoked term fences its pending work. Reopening marks previously started but unsettled work interrupted if its lease is still active. That lease may be released explicitly or expire. The authority keeps bounded in-memory ticket and action history over one v1 journal.
 
 ## v1 log and fixtures

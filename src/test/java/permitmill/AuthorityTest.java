@@ -38,6 +38,9 @@ public final class AuthorityTest {
         run("lease expiry during capacity update obeys new limit", AuthorityTest::expiryOnShrink);
         run("worker authorization, outcome and replay", AuthorityTest::worker);
         run("active work interrupted by reopen", AuthorityTest::interrupted);
+        run("release cost follows change, not term history", AuthorityTest::releaseCost);
+        run("first release after reopen matches inventory and receipt", AuthorityTest::reopenRelease);
+        run("simultaneous expiries settle once and replay", AuthorityTest::multiExpiry);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
         run("bad complete frame rejected without modifying bytes", AuthorityTest::corruptJournal);
         System.out.printf("Passed %d authority tests%n", count);
@@ -260,8 +263,100 @@ public final class AuthorityTest {
         }
     }
 
-    private static void journal(Path file) throws Exception {
+    /**
+     * History is built from settled leases. A single release must not scan those terms, so the
+     * per-transaction work depends on the change and the due set, never on the length of history.
+     */
+    private static void releaseCost(Path file) throws Exception {
         var clock = new FixtureClock(0);
+        long settled = 1500;
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            long time = 1;
+            for (long i = 0; i < settled; i++) {
+                clock.advanceTo(time);
+                long ticket = request(authority, "a", "old" + i, "cpu=1", 0, 50).ticket().id();
+                long term = authority.claim("a", ticket).lease().term();
+                authority.release("a", term, "r" + i);
+                time += 2;
+            }
+            clock.advanceTo(time);
+            long ticket = request(authority, "a", "live", "cpu=1", 0, 3_000_000).ticket().id();
+            long term = authority.claim("a", ticket).lease().term();
+            long released = authority.release("a", term, "final").effectiveAt();
+            equal(0L, countActive(authority));
+            equal(0L, authority.audit().inventory().get("cpu").occupied());
+            equal(released, authority.release("a", term, "final").effectiveAt());
+        }
+        try (var reopened = open(file, clock)) {
+            equal(0L, reopened.audit().inventory().get("cpu").occupied());
+        }
+    }
+
+    /** Reopen must persist the same lease history so its first release matches a warm release. */
+    private static void reopenRelease(Path file) throws Exception {
+        var clock = new FixtureClock(0);
+        long term;
+        long heldAt;
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 2);
+            long first = request(authority, "a", "warm", "cpu=1", 0, 50).ticket().id();
+            long firstTerm = authority.claim("a", first).lease().term();
+            authority.release("a", firstTerm, "warm");
+            clock.advanceTo(10);
+            long second = request(authority, "a", "kept", "cpu=1", 0, 500).ticket().id();
+            term = authority.claim("a", second).lease().term();
+            request(authority, "b", "next", "cpu=1", 0, 500);
+            heldAt = authority.audit().journal().seq();
+        }
+        try (var reopened = open(file, clock)) {
+            equal(heldAt, reopened.audit().journal().seq());
+            var receipt = reopened.release("a", term, "done");
+            equal(Lease.End.RELEASED, receipt.outcome());
+            equal(receipt, reopened.release("a", term, "done"));
+            equal(1L, reopened.audit().inventory().get("cpu").occupied());
+            equal(Ticket.Stage.OFFERED, reopened.request("b", 3).ticket().stage());
+        }
+        equal(Lease.End.RELEASED, Authority.inspect(file).leases().stream()
+            .filter(lease -> lease.term() == term).findFirst().orElseThrow().end());
+    }
+
+    private static long countActive(Authority authority) throws IOException {
+        return authority.audit().leases().stream().filter(permitmill.lease.Lease::active).count();
+    }
+
+    /** One tick must expire every due term exactly once, leaving later deadlines untouched. */
+    private static void multiExpiry(Path file) throws Exception {
+        var clock = new FixtureClock(0);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 4);
+            request(authority, "a", "t1", "cpu=1", 0, 30);
+            request(authority, "a", "t2", "cpu=1", 0, 30);
+            request(authority, "a", "t3", "cpu=1", 0, 80);
+            long first = authority.claim("a", 1).lease().term();
+            long second = authority.claim("a", 2).lease().term();
+            long third = authority.claim("a", 3).lease().term();
+            clock.advanceTo(30);
+            var snapshot = authority.audit();
+            equal(Lease.End.EXPIRED, leaseOf(snapshot, first).end());
+            equal(Lease.End.EXPIRED, leaseOf(snapshot, second).end());
+            equal(Lease.End.ACTIVE, leaseOf(snapshot, third).end());
+            equal(1L, snapshot.inventory().get("cpu").occupied());
+            equal(Lease.End.EXPIRED, authority.lease("a", first).end());
+            equal(Lease.End.ACTIVE, authority.lease("a", third).end());
+        }
+        var replayed = Authority.inspect(file);
+        equal(Lease.End.EXPIRED, leaseOf(replayed, 1L).end());
+        equal(Lease.End.EXPIRED, leaseOf(replayed, 2L).end());
+        equal(Lease.End.ACTIVE, leaseOf(replayed, 3L).end());
+        equal(1L, replayed.inventory().get("cpu").occupied());
+    }
+
+    private static Lease leaseOf(Authority.Audit audit, long term) {
+        return audit.leases().stream().filter(lease -> lease.term() == term).findFirst().orElseThrow();
+    }
+
+    private static void journal(Path file) throws Exception {        var clock = new FixtureClock(0);
         try (var active = open(file, clock)) {
             active.capacity("cpu", 1);
             rejects(IOException.class, () -> open(file, clock));

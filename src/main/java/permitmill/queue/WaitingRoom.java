@@ -1,35 +1,47 @@
 package permitmill.queue;
 
 import permitmill.inventory.Ledger;
+import permitmill.util.PersistentMap;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
+/**
+ * Tickets, request keys and the waiting order. All indexes are structurally shared, so a
+ * transaction snapshot is constant time and never walks settled tickets. Scheduling reads only the
+ * waiting index, whose size is bounded by the ticket limit rather than by request history.
+ */
 public final class WaitingRoom {
-    public static final Comparator<Ticket> ORDER = Comparator.comparingInt(Ticket::priority).reversed()
-        .thenComparingLong(Ticket::id);
+    private record Slot(int priority, long id) implements Comparable<Slot> {
+        @Override
+        public int compareTo(Slot other) {
+            int order = Integer.compare(other.priority, priority);
+            return order == 0 ? Long.compare(id, other.id) : order;
+        }
+    }
 
-    private final LinkedHashMap<Long, Ticket> tickets;
-    private final LinkedHashMap<Ticket.RequestKey, Long> keys;
+    private PersistentMap<Long, Ticket> tickets;
+    private PersistentMap<Ticket.RequestKey, Long> keys;
+    private PersistentMap<Slot, Long> waiting;
     private long highId;
 
     public WaitingRoom() {
-        tickets = new LinkedHashMap<>();
-        keys = new LinkedHashMap<>();
+        tickets = PersistentMap.empty();
+        keys = PersistentMap.empty();
+        waiting = PersistentMap.empty();
+        highId = 0;
     }
 
-    private WaitingRoom(WaitingRoom previous) {
-        tickets = new LinkedHashMap<>(previous.tickets);
-        keys = new LinkedHashMap<>(previous.keys);
-        highId = previous.highId;
+    private WaitingRoom(PersistentMap<Long, Ticket> tickets, PersistentMap<Ticket.RequestKey, Long> keys,
+                        PersistentMap<Slot, Long> waiting, long highId) {
+        this.tickets = tickets;
+        this.keys = keys;
+        this.waiting = waiting;
+        this.highId = highId;
     }
 
     public WaitingRoom copy() {
-        return new WaitingRoom(this);
+        return new WaitingRoom(tickets, keys, waiting, highId);
     }
 
     public long nextId() {
@@ -37,11 +49,12 @@ public final class WaitingRoom {
     }
 
     public void submit(Ticket ticket) {
-        if (ticket.id() != nextId() || keys.containsKey(ticket.requestKey()) || ticket.stage() != Ticket.Stage.WAITING) {
+        if (ticket.id() != nextId() || keys.get(ticket.requestKey()) != null || ticket.stage() != Ticket.Stage.WAITING) {
             throw new IllegalStateException("invalid ticket sequence or duplicate request key");
         }
-        keys.put(ticket.requestKey(), ticket.id());
-        tickets.put(ticket.id(), ticket);
+        keys = keys.put(ticket.requestKey(), ticket.id());
+        tickets = tickets.put(ticket.id(), ticket);
+        waiting = waiting.put(new Slot(ticket.priority(), ticket.id()), ticket.id());
         highId = ticket.id();
     }
 
@@ -50,7 +63,8 @@ public final class WaitingRoom {
     }
 
     public Ticket get(Ticket.RequestKey key) {
-        return tickets.get(keys.get(key));
+        Long id = keys.get(key);
+        return id == null ? null : tickets.get(id);
     }
 
     public Ticket require(long id) {
@@ -62,29 +76,45 @@ public final class WaitingRoom {
     }
 
     public void transition(long id, Ticket.Stage stage) {
-        tickets.put(id, require(id).changeStage(stage));
+        Ticket previous = require(id);
+        Ticket next = previous.changeStage(stage);
+        if (previous.stage() == Ticket.Stage.WAITING) {
+            waiting = waiting.remove(new Slot(previous.priority(), previous.id()));
+        }
+        if (next.stage() == Ticket.Stage.WAITING) {
+            waiting = waiting.put(new Slot(next.priority(), next.id()), next.id());
+        }
+        tickets = tickets.put(id, next);
     }
 
     public List<Ticket> waiting() {
         var result = new ArrayList<Ticket>();
-        for (Ticket ticket : tickets.values()) {
-            if (ticket.stage() == Ticket.Stage.WAITING) {
-                result.add(ticket);
-            }
-        }
-        result.sort(ORDER);
+        waiting.forEach((slot, id) -> result.add(tickets.get(id)));
         return List.copyOf(result);
     }
 
     public Ticket nextEligible(Ledger ledger) {
-        return waiting().stream().filter(ticket -> eligible(ledger, ticket)).findFirst().orElse(null);
+        Ticket found = null;
+        for (Ticket ticket : waiting()) {
+            if (eligible(ledger, ticket)) {
+                found = ticket;
+                break;
+            }
+        }
+        return found;
     }
 
     public static boolean eligible(Ledger ledger, Ticket ticket) {
         return ledger.canReserve(ticket.tenant(), ticket.requested());
     }
 
-    public Map<Long, Ticket> all() {
-        return Collections.unmodifiableMap(tickets);
+    public int size() {
+        return tickets.size();
+    }
+
+    public List<Ticket> all() {
+        var result = new ArrayList<Ticket>();
+        tickets.forEach((id, ticket) -> result.add(ticket));
+        return List.copyOf(result);
     }
 }

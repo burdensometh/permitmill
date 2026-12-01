@@ -9,12 +9,21 @@ public record Receipt(long term, Kind kind, String key, long argument, long effe
         RENEW, RELEASE
     }
 
-    public record Key(long term, Kind kind, String value) {
+    public record Key(long term, Kind kind, String value) implements Comparable<Key> {
         public Key {
             if (term < 1 || kind == null) {
                 throw new IllegalArgumentException("invalid receipt identity");
             }
             Ticket.checkIdentifier(value);
+        }
+
+        @Override
+        public int compareTo(Key other) {
+            int order = Long.compare(term, other.term);
+            if (order == 0) {
+                order = kind.compareTo(other.kind);
+            }
+            return order == 0 ? value.compareTo(other.value) : order;
         }
     }
 

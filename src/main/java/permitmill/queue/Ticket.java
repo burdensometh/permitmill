@@ -18,10 +18,16 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
     public static final int HIGHEST_PRIORITY = 100;
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
 
-    public record RequestKey(String tenant, String key) {
+    public record RequestKey(String tenant, String key) implements Comparable<RequestKey> {
         public RequestKey {
             checkIdentifier(tenant);
             checkIdentifier(key);
+        }
+
+        @Override
+        public int compareTo(RequestKey other) {
+            int order = tenant.compareTo(other.tenant);
+            return order == 0 ? key.compareTo(other.key) : order;
         }
     }
 

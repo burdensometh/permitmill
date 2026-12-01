@@ -44,7 +44,6 @@ final class AuthorityState {
         for (Event event : batch.events()) {
             apply(batch.time(), batch.operation(), event);
         }
-        verify(batch.time());
     }
 
     void apply(long time, Batch.Operation operation, Event event) {
@@ -140,7 +139,7 @@ final class AuthorityState {
                 require(receipt != null && receipt.effectiveAt() == lease.endedAt(), "revocation receipt is missing");
             }
         }
-        for (var ticket : queue.all().values()) {
+        for (var ticket : queue.all()) {
             require((ticket.stage() == Ticket.Stage.OFFERED) == (offers.get(ticket.id()) != null)
                 && (ticket.stage() == Ticket.Stage.CLAIMED) == claimed.containsKey(ticket.id()), "ticket has no matching offer or lease");
         }

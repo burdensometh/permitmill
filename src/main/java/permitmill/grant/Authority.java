@@ -74,6 +74,16 @@ public final class Authority implements AutoCloseable {
         }
         var state = new AuthorityState();
         Journal journal = Journal.open(file, fault, state::replay);
+        try {
+            state.verify(journal.metadata().effectiveTime());
+        } catch (RuntimeException inconsistent) {
+            try {
+                journal.close();
+            } catch (IOException closing) {
+                inconsistent.addSuppressed(closing);
+            }
+            throw inconsistent;
+        }
         var result = new Authority(journal, state, clock, offerWindow);
         try {
             result.transact(Operation.REOPEN, tx -> {
@@ -103,7 +113,7 @@ public final class Authority implements AutoCloseable {
                 }
                 return tx.view(existing.id());
             }
-            if (tx.state.queue.all().size() >= MAX_TICKETS) {
+            if (tx.state.queue.size() >= MAX_TICKETS) {
                 throw ApiFailure.limit("ticket history limit reached");
             }
             tx.state.ledger.requireKnown(requested);

@@ -90,7 +90,8 @@ final class AuthorityState {
 
     private void end(long time, Batch.Operation operation, Event.EndLease event) {
         switch (event.reason()) {
-            case RELEASED -> require(operation == Batch.Operation.RELEASE, "release operation mismatch");
+            case RELEASED -> require(operation == Batch.Operation.RELEASE
+                || operation == Batch.Operation.BATCH_RELEASE, "release operation mismatch");
             case WORK_SUCCEEDED, WORK_FAILED -> {
                 var action = attempts.forTerm(event.term());
                 var expected = event.reason() == Lease.End.WORK_SUCCEEDED ? Attempt.Outcome.SUCCEEDED : Attempt.Outcome.FAILED;

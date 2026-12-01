@@ -30,8 +30,24 @@ public final class Authority implements AutoCloseable {
     private static final int MAX_TICKETS = 2048;
     private static final int MAX_RUNNING = 32;
     private static final int MAX_RENEW_RECEIPTS = 8192;
+    private static final int MAX_RELEASE_RECEIPTS = 16384;
+    public static final int MAX_BATCH_RELEASES = 64;
 
     public record RequestView(Ticket ticket, Offer offer, Lease lease, Attempt attempt) {
+    }
+
+    /** One lease release requested inside a batch. */
+    public record ReleaseItem(long term, String key) {
+        public ReleaseItem {
+            if (term < 1) {
+                throw new IllegalArgumentException("term must be positive");
+            }
+            Ticket.checkIdentifier(key);
+        }
+    }
+
+    /** Per-item outcome of a batch release; failed items carry the same wire error shape as single routes. */
+    public record ReleaseResult(long term, String key, Receipt receipt, int status, String error, String message) {
     }
 
     public record OccupancyProof(Lease lease, Units held, Attempt attempt, long effectiveAt, long journalSequence) {
@@ -197,10 +213,71 @@ public final class Authority implements AutoCloseable {
             if (!lease.usableAt(tx.time)) {
                 throw ApiFailure.conflict("lease is no longer active");
             }
+            if (tx.state.leases.receiptCount(Receipt.Kind.RELEASE) >= MAX_RELEASE_RECEIPTS) {
+                throw ApiFailure.limit("release receipt history limit reached");
+            }
             tx.closeLease(term, Lease.End.RELEASED, key);
             tx.schedule();
             return tx.state.leases.receipt(identity);
         });
+    }
+
+    public synchronized List<ReleaseResult> releaseBatch(String tenant, List<ReleaseItem> items) throws IOException {
+        if (items.isEmpty() || items.size() > MAX_BATCH_RELEASES) {
+            throw new IllegalArgumentException("batch must contain between 1 and " + MAX_BATCH_RELEASES + " items");
+        }
+        return transact(Operation.BATCH_RELEASE, tx -> {
+            var results = new ArrayList<ReleaseResult>(items.size());
+            for (ReleaseItem item : items) {
+                var identity = new Receipt.Key(item.term(), Receipt.Kind.RELEASE, item.key());
+                try {
+                    Receipt previous = tx.state.leases.receipt(identity);
+                    if (previous != null) {
+                        results.add(ok(item, previous));
+                        continue;
+                    }
+                    Lease lease = tx.ownedLease(tenant, item.term());
+                    if (!lease.usableAt(tx.time)) {
+                        results.add(rejected(item, 409, "conflict", "lease is no longer active"));
+                        continue;
+                    }
+                    if (tx.state.leases.receiptCount(Receipt.Kind.RELEASE) >= MAX_RELEASE_RECEIPTS) {
+                        results.add(rejected(item, 429, "limit", "release receipt history limit reached"));
+                        continue;
+                    }
+                    tx.closeLease(item.term(), Lease.End.RELEASED, item.key());
+                    results.add(ok(item, tx.state.leases.receipt(identity)));
+                } catch (ApiFailure failure) {
+                    results.add(rejected(item, status(failure), code(failure), failure.getMessage()));
+                }
+            }
+            tx.schedule();
+            return results;
+        });
+    }
+
+    private static ReleaseResult ok(ReleaseItem item, Receipt receipt) {
+        return new ReleaseResult(item.term(), item.key(), receipt, 200, null, null);
+    }
+
+    private static ReleaseResult rejected(ReleaseItem item, int status, String error, String message) {
+        return new ReleaseResult(item.term(), item.key(), null, status, error, message);
+    }
+
+    private static int status(ApiFailure failure) {
+        return switch (failure.kind()) {
+            case NOT_FOUND -> 404;
+            case CONFLICT -> 409;
+            case LIMIT -> 429;
+        };
+    }
+
+    private static String code(ApiFailure failure) {
+        return switch (failure.kind()) {
+            case NOT_FOUND -> "not_found";
+            case CONFLICT -> "conflict";
+            case LIMIT -> "limit";
+        };
     }
 
     public synchronized Revocation revoke(long term, String key, String reason) throws IOException {

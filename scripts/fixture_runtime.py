@@ -174,6 +174,12 @@ class Running:
     def release(self, role, term, key):
         return self.request(role, f"/v1/leases/{term}/release", {"key": key})
 
+    def release_batch(self, role, items):
+        body = "&".join(
+            urllib.parse.urlencode({"term": term, "key": key}) for term, key in items
+        ).encode("ascii")
+        return self.request(role, "/v1/releases", raw=body)
+
     def launch(self, role, term, payload):
         return self.request(role, f"/v1/leases/{term}/work", {"payload": payload}, expected=202)
 

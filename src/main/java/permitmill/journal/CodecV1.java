@@ -213,6 +213,7 @@ final class CodecV1 {
             case REOPEN -> 9;
             case QUOTA -> 10;
             case REVOKE -> 11;
+            case BATCH_RELEASE -> 12;
         };
     }
 
@@ -229,6 +230,7 @@ final class CodecV1 {
             case 9 -> Batch.Operation.REOPEN;
             case 10 -> Batch.Operation.QUOTA;
             case 11 -> Batch.Operation.REVOKE;
+            case 12 -> Batch.Operation.BATCH_RELEASE;
             default -> throw new IOException("unknown operation");
         };
     }

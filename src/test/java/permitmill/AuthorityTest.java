@@ -40,6 +40,8 @@ public final class AuthorityTest {
         run("active work interrupted by reopen", AuthorityTest::interrupted);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
         run("bad complete frame rejected without modifying bytes", AuthorityTest::corruptJournal);
+        run("batch release: one flush, per-item failures, idempotent retry and reopen", AuthorityTest::batchRelease);
+        run("batch release shares one frame with the expiry sweep", AuthorityTest::batchReleaseSweep);
         System.out.printf("Passed %d authority tests%n", count);
     }
 
@@ -291,8 +293,136 @@ public final class AuthorityTest {
         }
     }
 
+    private static void batchRelease(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        long[] terms = new long[3];
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 4);
+            for (int index = 0; index < 3; index++) {
+                var ticket = request(authority, "a", "lease-" + index, "cpu=1", 0, 100);
+                terms[index] = authority.claim("a", ticket.ticket().id()).lease().term();
+            }
+            // A waiting ticket that must receive the freed units only after all releases settle.
+            var waiting = request(authority, "b", "next", "cpu=3", 0, 100);
+            equal(Ticket.Stage.WAITING, waiting.ticket().stage());
+            long flushesBefore = authority.audit().journal().flushes();
+            long seqBefore = authority.audit().journal().seq();
+
+            var items = new ArrayList<Authority.ReleaseItem>();
+            items.add(new Authority.ReleaseItem(terms[0], "k0"));
+            items.add(new Authority.ReleaseItem(999L, "missing"));                 // unknown term -> 404
+            items.add(new Authority.ReleaseItem(terms[1], "k1"));
+            items.add(new Authority.ReleaseItem(terms[2], "k2"));
+            var results = authority.releaseBatch("a", items);
+            equal(4, results.size());
+            equal(200, results.get(0).status());
+            equal(404, results.get(1).status());
+            equal("not_found", results.get(1).error());
+            equal(200, results.get(2).status());
+            equal(200, results.get(3).status());
+            equal(terms[0], results.get(0).receipt().term());
+            equal(Lease.End.RELEASED, results.get(0).receipt().outcome());
+
+            // One frame, one force for the whole batch; one follow-up sweep-free audit changes nothing.
+            equal(seqBefore + 1, authority.audit().journal().seq());
+            equal(flushesBefore + 1, authority.audit().journal().flushes());
+
+            // Freed capacity is re-offered in one serial-equivalent pass: b's waiting ticket now holds its
+            // three units, while every alpha lease is terminally released; one unit stays free.
+            var snapshot = authority.audit();
+            equal(3L, snapshot.inventory().get("cpu").occupied());
+            equal(Ticket.Stage.OFFERED, authority.request("b", waiting.ticket().id()).ticket().stage());
+            equal(List.of(waiting.ticket().id()),
+                snapshot.offers().stream().map(permitmill.grant.Offer::ticketId).toList());
+            equal(List.of(Lease.End.RELEASED, Lease.End.RELEASED, Lease.End.RELEASED),
+                snapshot.leases().stream().map(Lease::end).toList());
+
+            // Retrying the whole batch with the same keys replays stored receipts and writes nothing.
+            var retried = authority.releaseBatch("a", items);
+            equal(results, retried);
+            equal(seqBefore + 1, authority.audit().journal().seq());
+            equal(flushesBefore + 1, authority.audit().journal().flushes());
+
+            // A different key on an already released term conflicts, like the single release route.
+            var conflict = authority.releaseBatch("a", List.of(new Authority.ReleaseItem(terms[0], "other")));
+            equal(409, conflict.getFirst().status());
+            equal(seqBefore + 1, authority.audit().journal().seq());
+
+            // Tenant isolation: beta cannot settle alpha's active terms even inside a batch.
+            var foreignLease = request(authority, "a", "guarded", "cpu=1", 0, 100);
+            long guardedTerm = authority.claim("a", foreignLease.ticket().id()).lease().term();
+            long seqBeforeForeign = authority.audit().journal().seq();
+            var foreign = authority.releaseBatch("b", List.of(
+                new Authority.ReleaseItem(guardedTerm, "intrude"), new Authority.ReleaseItem(999L, "absent")));
+            equal(404, foreign.get(0).status());
+            equal(404, foreign.get(1).status());
+            equal(Lease.End.ACTIVE, authority.lease("a", guardedTerm).end());
+            equal(seqBeforeForeign, authority.audit().journal().seq());
+
+            // Input bounds for the batch itself.
+            rejects(IllegalArgumentException.class, () -> authority.releaseBatch("a", List.of()));
+            rejects(IllegalArgumentException.class,
+                () -> authority.releaseBatch("a", List.of(new Authority.ReleaseItem(0L, "k"))));
+            var oversized = new ArrayList<Authority.ReleaseItem>();
+            for (int index = 0; index <= Authority.MAX_BATCH_RELEASES; index++) {
+                oversized.add(new Authority.ReleaseItem(1L, "k" + index));
+            }
+            rejects(IllegalArgumentException.class, () -> authority.releaseBatch("a", oversized));
+        }
+        // Reopen: receipts survive, replays stay idempotent and the batch frame replays cleanly.
+        try (var again = open(file, clock)) {
+            equal(4L, again.audit().inventory().get("cpu").occupied());
+            var replay = again.releaseBatch("a", List.of(
+                new Authority.ReleaseItem(terms[0], "k0"),
+                new Authority.ReleaseItem(terms[1], "k1"),
+                new Authority.ReleaseItem(999L, "missing")));
+            equal(200, replay.get(0).status());
+            equal(200, replay.get(1).status());
+            equal(404, replay.get(2).status());
+            equal(0L, again.audit().journal().flushes());
+        }
+    }
+
     private static Authority open(Path file, FixtureClock clock) throws IOException {
         return Authority.open(file, clock, 20, FaultControl.disabled());
+    }
+
+    private static void batchReleaseSweep(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        long shortTerm;
+        long longTerm;
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 2);
+            var shortTicket = request(authority, "a", "short", "cpu=1", 0, 10);
+            shortTerm = authority.claim("a", shortTicket.ticket().id()).lease().term();
+            var longTicket = request(authority, "a", "long", "cpu=1", 0, 500);
+            longTerm = authority.claim("a", longTicket.ticket().id()).lease().term();
+
+            // The short lease expires first; the batch must sweep it before settling the long lease.
+            clock.advanceTo(120);
+            long flushesBefore = authority.audit().journal().flushes();
+            var results = authority.releaseBatch("a", List.of(
+                new Authority.ReleaseItem(shortTerm, "late"),
+                new Authority.ReleaseItem(longTerm, "timely")));
+            equal(409, results.get(0).status());
+            equal(200, results.get(1).status());
+
+            // Expiry and the accepted release are still a single forced frame.
+            equal(flushesBefore + 1, authority.audit().journal().flushes());
+            var snapshot = authority.audit();
+            equal(List.of(Lease.End.EXPIRED, Lease.End.RELEASED),
+                snapshot.leases().stream().map(Lease::end).toList());
+            equal(0L, snapshot.inventory().get("cpu").occupied());
+
+            // Reopening replays the mixed sweep-plus-batch frame through the same shape rules.
+        }
+        try (var again = open(file, clock)) {
+            var replayed = again.releaseBatch("a", List.of(new Authority.ReleaseItem(longTerm, "timely")));
+            equal(200, replayed.getFirst().status());
+            equal(0L, again.audit().journal().flushes());
+            equal(List.of(Lease.End.EXPIRED, Lease.End.RELEASED),
+                again.audit().leases().stream().map(Lease::end).toList());
+        }
     }
 
     private static Authority.RequestView request(Authority authority, String tenant, String key,

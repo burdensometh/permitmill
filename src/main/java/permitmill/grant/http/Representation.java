@@ -9,6 +9,7 @@ import permitmill.lease.Receipt;
 import permitmill.lease.Revocation;
 import permitmill.worker.Attempt;
 
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -55,6 +56,19 @@ public final class Representation {
         return object("term", receipt.term(), "kind", receipt.kind().name(), "key", receipt.key(),
             "argument", receipt.argument(), "effectiveAt", receipt.effectiveAt(), "expiresAt", receipt.expiresAt(),
             "outcome", receipt.outcome().name());
+    }
+
+    public static Map<String, Object> batchRelease(List<Authority.ReleaseResult> results) {
+        return object("results", results.stream().map(Representation::releaseResult).toList());
+    }
+
+    private static Map<String, Object> releaseResult(Authority.ReleaseResult result) {
+        if (result.receipt() != null) {
+            return object("term", result.term(), "key", result.key(), "status", 200,
+                "receipt", receipt(result.receipt()));
+        }
+        return object("term", result.term(), "key", result.key(), "status", result.status(),
+            "error", result.error(), "message", result.message());
     }
 
     public static Map<String, Object> proof(Authority.OccupancyProof proof) {

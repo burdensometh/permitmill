@@ -101,6 +101,59 @@ def worker(jar, root, boundary, expected, outcome):
             "final_sequence": final["journal"]["sequence"], "next_ticket": b}
 
 
+def batch(jar, root):
+    with Fixture(jar, root) as fixture:
+        with fixture.open("failed", fault="BATCH_RELEASE:MID_FRAME") as service:
+            service.capacity("cpu", 2)
+            first = service.submit("alpha", "one", "cpu=1", 1000)
+            second = service.submit("alpha", "two", "cpu=1", 1000)
+            term_a = service.claim("alpha", first["id"])["term"]
+            term_b = service.claim("alpha", second["id"])["term"]
+            waiting = service.submit("beta", "next", "cpu=2", 1000)
+            body = "&".join([f"term={term_a}&key=ba", f"term={term_b}&key=bb"])
+            closed(lambda: service.request("alpha", "/v1/releases", raw=body.encode()),
+                   service.process, 81)
+        torn = fixture.verify("inspect-batch-torn")
+        assert torn["journal"]["discardedTailBytes"] > 8
+        assert [lease["outcome"] for lease in torn["leases"]] == ["ACTIVE", "ACTIVE"]
+        assert torn["waiting"] == [waiting["id"]]
+        with fixture.open("reopen") as service:
+            # The torn frame left no half-transaction: both leases are still active and occupied.
+            assert service.audit()["inventory"]["cpu"]["occupied"] == 2
+            receipt = service.release_batch("alpha", [(term_a, "ba"), (term_b, "bb")])
+            assert [item["status"] for item in receipt["results"]] == [200, 200]
+            sequence = service.audit()["journal"]["sequence"]
+            assert service.view("beta", waiting["id"])["stage"] == "OFFERED"
+            # Replaying the same batch keys after reconnect returns the stored receipts, no new frame.
+            replayed = service.release_batch("alpha", [(term_a, "ba"), (term_b, "bb")])
+            assert replayed == receipt
+            assert service.audit()["journal"]["sequence"] == sequence
+        final = fixture.verify("inspect-batch-final")
+        assert [lease["outcome"] for lease in final["leases"]] == ["RELEASED", "RELEASED"]
+    return {"scenario": "torn BATCH_RELEASE", "exit": 81,
+            "discarded_tail": torn["journal"]["discardedTailBytes"],
+            "final_sequence": final["journal"]["sequence"]}
+
+
+def batch_forced(jar, root):
+    with Fixture(jar, root) as fixture:
+        with fixture.open("failed", fault="BATCH_RELEASE:AFTER_FORCE") as service:
+            service.capacity("cpu", 1)
+            ticket = service.submit("alpha", "one", "cpu=1", 1000)
+            term = service.claim("alpha", ticket["id"])["term"]
+            closed(lambda: service.release_batch("alpha", [(term, "durable")]),
+                   service.process, 82)
+        forced = fixture.verify("inspect-batch-forced")
+        assert forced["journal"]["discardedTailBytes"] == 0
+        assert forced["leases"][0]["outcome"] == "RELEASED"
+        with fixture.open("reopen") as service:
+            retried = service.release_batch("alpha", [(term, "durable")])
+            assert retried["results"][0]["status"] == 200
+            assert retried["results"][0]["receipt"]["term"] == term
+            assert service.audit()["journal"]["sessionFlushes"] == 0
+    return {"scenario": "forced BATCH_RELEASE without reply", "exit": 82, "term": term}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--jar", required=True)
@@ -113,6 +166,8 @@ def main():
         claim(args.jar, root / "forced-claim"),
         worker(args.jar, root / "worker-before", "BEFORE_APPEND", 80, "INTERRUPTED"),
         worker(args.jar, root / "worker-after", "AFTER_FORCE", 82, "SUCCEEDED"),
+        batch(args.jar, root / "torn-batch"),
+        batch_forced(args.jar, root / "forced-batch"),
     ]
     write_json(root / "summary.json", results)
     for result in results:

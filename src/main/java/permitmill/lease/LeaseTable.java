@@ -90,6 +90,16 @@ public final class LeaseTable {
         return receipts.size() + revocations.size();
     }
 
+    public int receiptCount(Receipt.Kind kind) {
+        int total = 0;
+        for (Receipt receipt : receipts.values()) {
+            if (receipt.kind() == kind) {
+                total++;
+            }
+        }
+        return total;
+    }
+
     public long proposedDeadline(Lease lease, long now, long extension) {
         Ticket.checkDuration(extension);
         long deadline = Math.addExact(lease.expiresAt(), extension);

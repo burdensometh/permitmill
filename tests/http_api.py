@@ -65,7 +65,75 @@ def scenarios(jar, directory):
         assert fixture.verify("http-replay")["attempts"][-1]["outcome"] == "FENCED"
         with fixture.open("http-reopen", clock=600) as service:
             assert service.request("admin", "/v1/admin/revoke", revocation) == revoked
+        batch_http(fixture)
     print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation and audited occupancy")
+
+
+def batch_http(fixture):
+    with fixture.open("http-batch", clock=700) as service:
+        service.capacity("cpu", 4)
+        terms = []
+        for index in range(3):
+            ticket = service.submit("alpha", f"bulk-{index}", "cpu=1")
+            terms.append(service.claim("alpha", ticket["id"])["term"])
+        waiting = service.submit("beta", "bulk-wait", "cpu=3")
+        assert waiting["stage"] == "WAITING"
+
+        # One frame for the mixed batch; the missing term fails inside the same response.
+        flushes = service.audit()["journal"]["sessionFlushes"]
+        sequence = service.audit()["journal"]["sequence"]
+        reply = service.release_batch("alpha", [
+            (terms[0], "b0"), (9999, "absent"), (terms[1], "b1"), (terms[2], "b2"),
+        ])
+        statuses = [item["status"] for item in reply["results"]]
+        assert statuses == [200, 404, 200, 200]
+        assert reply["results"][1]["error"] == "not_found"
+        assert reply["results"][0]["receipt"]["outcome"] == "RELEASED"
+        audit = service.audit()
+        assert audit["journal"]["sessionFlushes"] == flushes + 1
+        assert audit["journal"]["sequence"] == sequence + 1
+        assert service.view("beta", waiting["id"])["stage"] == "OFFERED"
+
+        # Retrying the identical batch replays receipts without another flush.
+        again = service.release_batch("alpha", [
+            (terms[0], "b0"), (9999, "absent"), (terms[1], "b1"), (terms[2], "b2"),
+        ])
+        assert again == reply
+        audit = service.audit()
+        assert audit["journal"]["sessionFlushes"] == flushes + 1
+        assert audit["journal"]["sequence"] == sequence + 1
+
+        # A lease owned by another tenant is per-item 404, while a known receipt still replays for anyone;
+        # no frame is written when every item fails.
+        guarded = service.claim("alpha", service.submit("alpha", "bulk-guarded", "cpu=1")["id"])
+        foreign = service.release_batch("beta", [(guarded["term"], "intruder"), (9999, "absent")])
+        assert [item["status"] for item in foreign["results"]] == [404, 404]
+        assert service.view("alpha", guarded["request"])["lease"]["outcome"] == "ACTIVE"
+        foreign_seq = service.audit()["journal"]["sequence"]
+        assert service.release_batch("beta", [(guarded["term"], "intruder")])["results"][0]["status"] == 404
+        assert service.audit()["journal"]["sequence"] == foreign_seq
+        clash = service.release_batch("alpha", [(terms[0], "different")])
+        assert clash["results"][0]["status"] == 409 and clash["results"][0]["error"] == "conflict"
+
+        # Form and routing validation.
+        service.request("alpha", "/v1/releases", raw=b"term=1", expected=400)
+        service.request("alpha", "/v1/releases",
+                        raw=b"term=1&key=k&term=2", expected=400)
+        service.request("alpha", "/v1/releases",
+                        raw=b"term=1&term=2&key=a", expected=400)
+        service.request("alpha", "/v1/releases", raw=b"term=0&key=k", expected=400)
+        service.request("alpha", "/v1/releases", raw=b"term=1&key=" + b"k" * 65, expected=400)
+        service.request("alpha", "/v1/releases", raw=b"term=1&key=k&bogus=x", expected=400)
+        service.request("alpha", "/v1/releases", method="GET", expected=405)
+        service.request(None, "/v1/releases", raw=b"term=1&key=k", expected=401)
+    replayed = fixture.verify("http-batch-replay")
+    released = [lease for lease in replayed["leases"] if lease["outcome"] == "RELEASED"]
+    assert len(released) == 3
+    with fixture.open("http-batch-reopen", clock=750) as service:
+        retried = service.release_batch("alpha", [(terms[0], "b0"), (9999, "absent")])
+        assert [item["status"] for item in retried["results"]] == [200, 404]
+        assert service.audit()["journal"]["sessionFlushes"] == 0
+    print("PASS batch release: single flush, mixed per-item outcomes, idempotent retry, isolation and validation")
 
 
 def main():

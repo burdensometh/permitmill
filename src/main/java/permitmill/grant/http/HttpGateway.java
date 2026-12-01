@@ -12,6 +12,7 @@ import permitmill.worker.Supervisor;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,6 +30,7 @@ public final class HttpGateway implements AutoCloseable {
     private static final Set<String> SUBMIT = Set.of("key", "units", "priority", "duration");
     private static final Set<String> RENEW = Set.of("key", "extension");
     private static final Set<String> RELEASE = Set.of("key");
+    private static final Set<String> BATCH_RELEASE = Set.of("term", "key");
     private static final Set<String> START = Set.of("payload");
     private static final Set<String> CAPACITY = Set.of("resource", "quantity");
     private static final Set<String> QUOTA = Set.of("tenant", "resource", "limit");
@@ -124,9 +126,33 @@ public final class HttpGateway implements AutoCloseable {
         return switch (path[2]) {
             case "requests" -> requests(exchange, path, principal.tenant());
             case "leases" -> leases(exchange, path, principal.tenant());
+            case "releases" -> releases(exchange, path, principal.tenant());
             case "attempts" -> attempts(exchange, path, principal.tenant());
             default -> throw notFound();
         };
+    }
+
+    private Response releases(HttpExchange exchange, String[] path, String tenant) throws IOException {
+        if (path.length != 3) {
+            throw notFound();
+        }
+        method(exchange, "POST");
+        Form form = Form.readRepeated(exchange, BATCH_RELEASE);
+        List<String> terms = form.values("term");
+        List<String> keys = form.values("key");
+        if (terms.isEmpty() || terms.size() != keys.size()) {
+            throw new IllegalArgumentException("batch needs matching term and key entries");
+        }
+        if (terms.size() > Authority.MAX_BATCH_RELEASES) {
+            throw new WireFailure(413, "body_too_large", "batch exceeds " + Authority.MAX_BATCH_RELEASES + " items");
+        }
+        var items = new ArrayList<Authority.ReleaseItem>(terms.size());
+        for (int index = 0; index < terms.size(); index++) {
+            long term = Form.parseNumber(terms.get(index), "term", 1, Long.MAX_VALUE);
+            items.add(new Authority.ReleaseItem(term, keys.get(index)));
+        }
+        List<Authority.ReleaseResult> results = authority.releaseBatch(tenant, items);
+        return ok(Representation.batchRelease(results));
     }
 
     private Response requests(HttpExchange exchange, String[] path, String tenant) throws IOException {

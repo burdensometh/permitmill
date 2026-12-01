@@ -36,6 +36,7 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | GET | `/v1/leases/{term}/proof` | | Ledger-verified held units, term and observed journal sequence |
 | POST | `/v1/leases/{term}/renew` | `key`, `extension` | Durable renewal receipt |
 | POST | `/v1/leases/{term}/release` | `key` | Durable release receipt |
+| POST | `/v1/releases` | repeated `term`, `key` pairs | Per-item receipts or errors in one frame |
 | POST | `/v1/leases/{term}/work` | `payload` | Controlled child attempt |
 | GET | `/v1/attempts/{id}` | | Attempt result and proof |
 | POST | `/v1/admin/capacity` | `resource`, `quantity` | Updated audited stock |
@@ -46,6 +47,8 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
+
+`POST /v1/releases` settles several distinct lease terms in one call. Encode the batch as repeated, positionally paired form fields, for example `term=7&key=a&term=9&key=b`, with at most 64 pairs. Every accepted item is closed and re-offered inside a single journal frame that is forced once, so a batch of `n` releases costs one flush rather than `n`. An item that references an unknown or foreign term, an inactive lease, or a key already used with another release fails independently with the same status and error shape as the single-release route; other items still commit. Item order is the request order, and the resulting capacity changes and new offers are equivalent to running those releases serially. Each item keeps its own `(term, key)` idempotency: reconnecting and resending the same batch replays the stored receipts for committed items without writing another frame, while items that never committed are retried safely. Because the whole batch is one frame, a crash before the frame is forced discards every item atomically on reopen; a crash after the force leaves the receipts recoverable with their original keys.
 
 The only worker action is a fixed Java subprocess that returns the SHA-256 digest of the attempt identifier and input. An accepted result settles the lease and frees the capacity in the same durable transaction. An expired, released or administratively revoked term fences its pending work. Reopening marks previously started but unsettled work interrupted if its lease is still active. That lease may be released explicitly or expire. The authority keeps bounded in-memory ticket and action history over one v1 journal.
 

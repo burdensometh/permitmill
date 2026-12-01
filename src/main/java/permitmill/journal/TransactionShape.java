@@ -38,6 +38,12 @@ final class TransactionShape {
                 require(batch.operation() == Batch.Operation.FINISH_WORK);
                 continue;
             }
+            if (event instanceof Event.EndLease end && end.reason() == Lease.End.RELEASED) {
+                require(batch.operation() == Batch.Operation.RELEASE
+                    || batch.operation() == Batch.Operation.BATCH_RELEASE);
+                hasMutation = true;
+                continue;
+            }
             if (hasMutation || offered && inventoryChange) {
                 invalid("invalid position for request mutation");
             }
@@ -53,7 +59,7 @@ final class TransactionShape {
             case Event.Submit ignored -> Batch.Operation.SUBMIT;
             case Event.Claim ignored -> Batch.Operation.CLAIM;
             case Event.Renew ignored -> Batch.Operation.RENEW;
-            case Event.EndLease ignored -> Batch.Operation.RELEASE;
+            case Event.EndLease ignored -> throw new IllegalStateException("lease ending is validated by its outcome");
             case Event.Revoke ignored -> Batch.Operation.REVOKE;
             case Event.StartWork ignored -> Batch.Operation.START_WORK;
             case Event.Reserve ignored -> throw new IllegalStateException("offer is an auxiliary event");

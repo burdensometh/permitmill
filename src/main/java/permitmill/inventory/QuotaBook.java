@@ -50,10 +50,13 @@ final class QuotaBook {
         return limits.getOrDefault(key, UNLIMITED);
     }
 
-    boolean permits(String tenant, String resource, long quantity) {
+    Ledger.Quota position(String tenant, String resource) {
         var key = new Key(tenant, resource);
         Long cap = limits.get(key);
-        return cap == null || quantity <= cap - allocated.getOrDefault(key, 0L);
+        long held = allocated.getOrDefault(key, 0L);
+        Long free = cap == null ? null : Math.max(0, cap - held);
+        long debt = cap == null ? 0 : Math.max(0, held - cap);
+        return new Ledger.Quota(cap, held, free, debt);
     }
 
     void add(Ledger.Reservation reservation) {
@@ -102,11 +105,7 @@ final class QuotaBook {
     }
 
     private void put(Map<String, Map<String, Ledger.Quota>> report, Key key) {
-        Long cap = limits.get(key);
-        long held = allocated.getOrDefault(key, 0L);
-        Long free = cap == null ? null : Math.max(0, cap - held);
-        long debt = cap == null ? 0 : Math.max(0, held - cap);
         report.computeIfAbsent(key.tenant(), ignored -> new TreeMap<>())
-            .put(key.resource(), new Ledger.Quota(cap, held, free, debt));
+            .put(key.resource(), position(key.tenant(), key.resource()));
     }
 }

@@ -53,7 +53,11 @@ final class OfferTable {
         if (!ticket.equals(first)) {
             throw new IllegalStateException("offer violates eligible queue order");
         }
-        ledger.reserve(ticket.reservation());
+        Ledger.Assessment assessment = ledger.assess(ticket.id(), ticket.tenant(), ticket.requested());
+        if (!assessment.permitsReservation()) {
+            throw new IllegalStateException("offer exceeds free capacity or quota");
+        }
+        ledger.reserve(assessment);
         byTicket.put(ticket.id(), offer);
         queue.transition(ticket.id(), Ticket.Stage.OFFERED);
     }
@@ -74,7 +78,12 @@ final class OfferTable {
         if (offer == null || offer.expiredAt(now)) {
             throw new IllegalStateException("cannot claim missing or expired offer");
         }
-        ledger.requireReservation(ticket.reservation());
+        // The reservation granted when the offer was created is the decision input, so shrinking
+        // stock or quota cannot invalidate a legitimate claim.
+        Ledger.Assessment assessment = ledger.assess(ticket.id(), ticket.tenant(), ticket.requested());
+        if (!assessment.confirmsReservation()) {
+            throw new IllegalStateException("offer and inventory entry disagree");
+        }
         byTicket.remove(ticket.id());
         queue.transition(ticket.id(), Ticket.Stage.CLAIMED);
         return ticket;

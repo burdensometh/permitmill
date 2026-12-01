@@ -32,6 +32,7 @@ public final class AuthorityTest {
         run("priority, tie order and bypass of blocked ticket", AuthorityTest::priority);
         run("concurrent claim and competing capacity", AuthorityTest::competing);
         run("quota shrink and durable debt", AuthorityTest::quota);
+        run("one inventory assessment drives reserve, claim and release", AuthorityTest::sharedAssessment);
         run("release receipts survive reopens", AuthorityTest::receipts);
         run("absolute expiry, renew key and term fencing", AuthorityTest::expiry);
         run("offer expiry hands off exactly once", AuthorityTest::offerExpiry);
@@ -145,6 +146,58 @@ public final class AuthorityTest {
             equal(Ticket.Stage.WAITING, again.request("a", 2).ticket().stage());
             again.quota("a", "cpu", -1);
             equal(Ticket.Stage.OFFERED, again.request("a", 2).ticket().stage());
+        }
+    }
+
+    private static void sharedAssessment(Path file) throws Exception {
+        var ledger = new permitmill.inventory.Ledger();
+        ledger.configure("cpu", 2);
+        ledger.configure("io", 1);
+        ledger.quota("a", "cpu", 1);
+        var candidate = new permitmill.inventory.Ledger.Reservation(7, "a", Units.parse("cpu=1,io=1"));
+        var fresh = ledger.assess(candidate.ticketId(), candidate.tenant(), candidate.units());
+        // The result itself carries ticket, tenant, vector and every capacity and quota figure.
+        equal(7L, fresh.ticketId());
+        equal("a", fresh.tenant());
+        equal(Units.parse("cpu=1,io=1"), fresh.requested());
+        equal(null, fresh.existing());
+        equal(new permitmill.inventory.Ledger.Resource(2, 0, 2, 0), fresh.resources().get("cpu"));
+        equal(new permitmill.inventory.Ledger.Resource(1, 0, 1, 0), fresh.resources().get("io"));
+        equal(new permitmill.inventory.Ledger.Quota(1L, 0, 1L, 0), fresh.quotas().get("cpu"));
+        equal(null, fresh.quotas().get("io").limit());
+        if (!fresh.permitsReservation()) {
+            throw new AssertionError("free capacity and quota must permit a first reservation");
+        }
+        ledger.reserve(fresh);
+        var recorded = ledger.assess(candidate.ticketId(), candidate.tenant(), candidate.units());
+        equal(candidate, recorded.existing());
+        if (recorded.permitsReservation() || !recorded.confirmsReservation()) {
+            throw new AssertionError("a recorded reservation must be confirmed, not re-granted");
+        }
+        // Shrink both dimensions; debt is part of the same assessment result.
+        ledger.configure("io", 0);
+        ledger.quota("a", "cpu", 0);
+        var squeezed = ledger.assess(candidate.ticketId(), candidate.tenant(), candidate.units());
+        equal(1L, squeezed.resources().get("io").debt());
+        equal(1L, squeezed.quotas().get("cpu").debt());
+        if (squeezed.permitsReservation()) {
+            throw new AssertionError("debt must block a new reservation");
+        }
+        if (!squeezed.confirmsReservation()) {
+            throw new AssertionError("debt must not disturb a legitimate claim");
+        }
+        ledger.release(ledger.assess(candidate.ticketId(), candidate.tenant(), candidate.units()));
+        equal(null, ledger.assess(candidate.ticketId(), candidate.tenant(), candidate.units()).existing());
+        // End to end: an offered ticket survives a shrink and claims from the same facts.
+        var clock = new FixtureClock(20);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            request(authority, "a", "keep", "cpu=1", 0, 100);
+            authority.capacity("cpu", 0);
+            equal(Lease.End.ACTIVE, authority.claim("a", 1).lease().end());
+            equal(1L, authority.audit().inventory().get("cpu").debt());
+            authority.release("a", 1, "settle");
+            equal(0L, authority.audit().inventory().get("cpu").occupied());
         }
     }
 

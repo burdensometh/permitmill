@@ -81,7 +81,7 @@ public final class WaitingRoom {
     }
 
     public static boolean eligible(Ledger ledger, Ticket ticket) {
-        return ledger.canReserve(ticket.tenant(), ticket.requested());
+        return ledger.assess(ticket.id(), ticket.tenant(), ticket.requested()).permitsReservation();
     }
 
     public Map<Long, Ticket> all() {

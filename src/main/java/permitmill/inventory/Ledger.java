@@ -21,6 +21,56 @@ public final class Ledger {
         }
     }
 
+    /**
+     * One ticket's inventory facts, derived once from the ledger. The first-reservation entry
+     * point and the claim of an offer created earlier both decide from this same result, and
+     * release is checked against the same recorded reservation. The ticket number, tenant,
+     * request vector, any reservation already recorded for the ticket, and the capacity and
+     * quota figures (including debt) of every requested dimension are embedded, so a decision
+     * can be audited without consulting mutable ledger state.
+     */
+    public record Assessment(long ticketId, String tenant, Units requested, Reservation existing,
+                             Map<String, Resource> resources, Map<String, Quota> quotas) {
+        public Assessment {
+            Objects.requireNonNull(requested, "requested");
+            Objects.requireNonNull(resources, "resources");
+            Objects.requireNonNull(quotas, "quotas");
+            if (ticketId < 1 || tenant == null || tenant.isEmpty() || requested.isEmpty()) {
+                throw new IllegalArgumentException("invalid assessment");
+            }
+            resources = Collections.unmodifiableMap(new TreeMap<>(resources));
+            quotas = Collections.unmodifiableMap(new TreeMap<>(quotas));
+            if (!resources.keySet().equals(requested.names()) || !quotas.keySet().equals(requested.names())) {
+                throw new IllegalArgumentException("assessment must describe exactly the requested dimensions");
+            }
+        }
+
+        /** A new reservation needs no existing entry of its own and free capacity and quota in every dimension. */
+        public boolean permitsReservation() {
+            if (existing != null) {
+                return false;
+            }
+            for (var amount : requested.amounts().entrySet()) {
+                if (amount.getValue() > resources.get(amount.getKey()).available()) {
+                    return false;
+                }
+                Long free = quotas.get(amount.getKey()).available();
+                if (free != null && amount.getValue() > free) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * An existing reservation remains usable when capacity or quota shrinks, possibly into
+         * debt: the recorded entry is what the ledger granted, so it is never re-priced.
+         */
+        public boolean confirmsReservation() {
+            return existing != null && existing.equals(new Reservation(ticketId, tenant, requested));
+        }
+    }
+
     private final QuotaBook quotas;
     private final TreeMap<String, Long> capacity;
     private final TreeMap<String, Long> occupied;
@@ -82,21 +132,35 @@ public final class Ledger {
         return quotas.snapshot();
     }
 
-    public boolean canReserve(String tenant, Units units) {
-        for (var requested : units.amounts().entrySet()) {
-            var resource = info(requested.getKey());
-            if (resource == null || requested.getValue() > resource.available()
-                    || !quotas.permits(tenant, requested.getKey(), requested.getValue())) {
-                return false;
+    /**
+     * Derive the single inventory judgement shared by first reservation, offer claim and
+     * release. {@code ticketId} identifies the ticket the vector belongs to; the reservation
+     * recorded for it, if any, is part of the result rather than a separate lookup.
+     */
+    public Assessment assess(long ticketId, String tenant, Units units) {
+        var resources = new TreeMap<String, Resource>();
+        var positions = new TreeMap<String, Quota>();
+        for (String name : units.names()) {
+            Resource info = info(name);
+            if (info == null) {
+                throw new IllegalArgumentException("unconfigured resource: " + name);
             }
+            resources.put(name, info);
+            positions.put(name, quotas.position(tenant, name));
         }
-        return true;
+        return new Assessment(ticketId, tenant, units, reservations.get(ticketId), resources, positions);
     }
 
     public void reserve(Reservation reservation) {
-        if (reservations.containsKey(reservation.ticketId()) || !canReserve(reservation.tenant(), reservation.units())) {
+        reserve(assess(reservation.ticketId(), reservation.tenant(), reservation.units()));
+    }
+
+    /** Commit a first reservation whose {@link Assessment} approved it. */
+    public void reserve(Assessment approved) {
+        if (!approved.permitsReservation()) {
             throw new IllegalStateException("reservation conflicts with capacity or identity");
         }
+        var reservation = new Reservation(approved.ticketId(), approved.tenant(), approved.requested());
         reservation.units().amounts().forEach((name, quantity) -> occupied.merge(name, quantity, Long::sum));
         quotas.add(reservation);
         reservations.put(reservation.ticketId(), reservation);
@@ -104,13 +168,22 @@ public final class Ledger {
 
     /** An existing reservation remains valid when configured capacity shrinks. */
     public void requireReservation(Reservation expected) {
-        if (!Objects.equals(reservations.get(expected.ticketId()), expected)) {
+        Assessment assessment = assess(expected.ticketId(), expected.tenant(), expected.units());
+        if (!assessment.confirmsReservation()) {
             throw new IllegalStateException("offer and inventory entry disagree");
         }
     }
 
     public void release(Reservation expected) {
-        requireReservation(expected);
+        release(assess(expected.ticketId(), expected.tenant(), expected.units()));
+    }
+
+    /** Release the recorded reservation confirmed by {@link Assessment#confirmsReservation()}. */
+    public void release(Assessment confirmed) {
+        if (!confirmed.confirmsReservation()) {
+            throw new IllegalStateException("offer and inventory entry disagree");
+        }
+        var expected = confirmed.existing();
         expected.units().amounts().forEach((name, amount) -> {
             long remaining = occupied.getOrDefault(name, 0L) - amount;
             if (remaining < 0) {

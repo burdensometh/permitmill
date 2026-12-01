@@ -2,6 +2,7 @@ package permitmill.grant.http;
 
 import permitmill.grant.Authority;
 import permitmill.grant.Offer;
+import permitmill.inventory.Increment;
 import permitmill.inventory.Ledger;
 import permitmill.journal.Journal;
 import permitmill.lease.Lease;
@@ -69,10 +70,21 @@ public final class Representation {
     }
 
     public static Map<String, Object> audit(Authority.Audit audit) {
-        return object("now", audit.now(), "journal", journal(audit.journal()), "inventory", inventory(audit.inventory()),
-            "quotas", quotas(audit.quotas()), "waiting", audit.waiting(), "offers", audit.offers().stream().map(Representation::offer).toList(),
+        return object("now", audit.now(), "journal", journal(audit.journal()), "inventory", inventory(audit.stocks()),
+            "stock", stock(audit.stocks()),
+            "increments", audit.increments().stream().map(item -> increment(item, audit.now())).toList(),
+            "quotas", quotas(audit.quotas()), "waiting", audit.waiting(),
+            "offers", audit.offers().stream().map(Representation::offer).toList(),
             "leases", audit.leases().stream().map(Representation::lease).toList(),
             "attempts", audit.attempts().stream().map(Representation::attempt).toList(), "receipts", audit.receipts());
+    }
+
+    /** Status is the effective state at {@code now}: a due entry stops granting before its sweep is journaled. */
+    public static Map<String, Object> increment(Increment increment, long now) {
+        boolean active = increment.active() && now < increment.expiresAt();
+        return object("key", increment.key(), "resource", increment.resource(), "quantity", increment.quantity(),
+            "registeredAt", increment.registeredAt(), "expiresAt", increment.expiresAt(),
+            "status", active ? "ACTIVE" : "EXPIRED");
     }
 
     public static Map<String, Object> journal(Journal.Metadata metadata) {
@@ -92,11 +104,20 @@ public final class Representation {
         return result;
     }
 
-    private static Map<String, Object> inventory(Map<String, Ledger.Resource> inventory) {
+    private static Map<String, Object> inventory(Map<String, Ledger.Stock> stocks) {
         var result = new TreeMap<String, Object>();
-        inventory.forEach((name, value) -> result.put(name,
+        stocks.forEach((name, value) -> result.put(name,
             object("capacity", value.capacity(), "occupied", value.occupied(),
                 "available", value.available(), "debt", value.debt())));
+        return result;
+    }
+
+    /** Full reconciliation of resident capacity, remaining increments and debt per resource. */
+    private static Map<String, Object> stock(Map<String, Ledger.Stock> stocks) {
+        var result = new TreeMap<String, Object>();
+        stocks.forEach((name, value) -> result.put(name,
+            object("resident", value.resident(), "increments", value.increments(), "capacity", value.capacity(),
+                "occupied", value.occupied(), "available", value.available(), "debt", value.debt())));
         return result;
     }
 }

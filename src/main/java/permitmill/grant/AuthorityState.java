@@ -1,5 +1,6 @@
 package permitmill.grant;
 
+import permitmill.inventory.Increment;
 import permitmill.inventory.Ledger;
 import permitmill.journal.Batch;
 import permitmill.journal.Event;
@@ -57,6 +58,12 @@ final class AuthorityState {
                 require(operation == Batch.Operation.QUOTA, "quota operation mismatch");
                 ledger.quota(quota.tenant(), quota.resource(), quota.limit());
             }
+            case Event.Increment increment -> {
+                require(operation == Batch.Operation.INCREMENT, "increment operation mismatch");
+                ledger.register(Increment.register(increment.key(), increment.resource(), increment.quantity(),
+                    time, increment.expiresAt()), time);
+            }
+            case Event.ExpireIncrement expiry -> ledger.expire(expiry.key(), time);
             case Event.Submit submitted -> {
                 var ticket = submitted.ticket();
                 require(operation == Batch.Operation.SUBMIT && ticket.enqueuedAt() == time, "submission metadata mismatch");
@@ -144,8 +151,8 @@ final class AuthorityState {
             require((ticket.stage() == Ticket.Stage.OFFERED) == (offers.get(ticket.id()) != null)
                 && (ticket.stage() == Ticket.Stage.CLAIMED) == claimed.containsKey(ticket.id()), "ticket has no matching offer or lease");
         }
-        ledger.verify(reservations);
-        require(queue.nextEligible(ledger) == null, "eligible waiting ticket was never offered");
+        ledger.verify(reservations, time);
+        require(queue.nextEligible(ledger, time) == null, "eligible waiting ticket was never offered");
         attempts.verify();
         for (var attempt : attempts.history()) {
             Lease lease = leases.require(attempt.term());

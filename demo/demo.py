@@ -63,12 +63,21 @@ def run(jar, output):
             released = service.release("alpha", current["term"], "done")
             assert service.release("alpha", current["term"], "done") == released
             assert service.audit()["inventory"]["cpu"]["available"] == 1
+            burst = service.increment("burst", "cpu", 1, 60)
+            boosted = service.audit()["stock"]["cpu"]
+            assert boosted["resident"] == 1 and boosted["increments"] == 1 and boosted["capacity"] == 2
+            # The new units immediately satisfy the waiting joint request.
+            assert service.view("beta", blocked["id"])["stage"] == "OFFERED"
+            assert boosted["occupied"] == 2 and boosted["available"] == 0
+            assert service.increment("burst", "cpu", 1, 60) == burst
         final = fixture.verify("demo-final-verify")
+        assert final["increments"][0]["status"] == "ACTIVE" and final["stock"]["cpu"]["capacity"] == 2
         trace.append({"event": "original v1 read and reopen", "v1_sha256": before, "original_sequence":
-                      offline["journal"]["sequence"], "released": released, "final_sequence": final["journal"]["sequence"]})
+                      offline["journal"]["sequence"], "released": released, "increment": burst,
+                      "final_sequence": final["journal"]["sequence"]})
     write_json(output / "trace.json", trace)
     print(f"PASS original v1 header, verify and reopen: {before}")
-    print("PASS joint grant, renewal, shrink debt, real child proof, exact-deadline handoff and durable idempotent release")
+    print("PASS joint grant, renewal, shrink debt, real child proof, exact-deadline handoff, durable idempotent release and keyed temporary increment")
 
 
 def main():

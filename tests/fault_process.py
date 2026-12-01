@@ -101,6 +101,24 @@ def worker(jar, root, boundary, expected, outcome):
             "final_sequence": final["journal"]["sequence"], "next_ticket": b}
 
 
+def increment(jar, root):
+    with Fixture(jar, root) as fixture:
+        with fixture.open("failed", fault="INCREMENT:AFTER_FORCE") as service:
+            service.capacity("cpu", 0)
+            closed(lambda: service.increment("burst", "cpu", 2, 50), service.process, 82)
+        before = digest(fixture.journal)
+        saved = fixture.verify("inspect-forced")
+        assert saved["increments"][0]["status"] == "ACTIVE" and saved["stock"]["cpu"]["capacity"] == 2
+        with fixture.open("reopen", clock=100) as service:
+            # The forced registration is durable: the retry replays it without doubling the units.
+            assert service.increment("burst", "cpu", 2, 50) == saved["increments"][0]
+            assert service.audit()["stock"]["cpu"]["increments"] == 2
+            assert service.audit()["journal"]["sequence"] == saved["journal"]["sequence"]
+        assert digest(fixture.journal) == before
+    return {"scenario": "forced INCREMENT without reply", "exit": 82, "raw_sha256": before,
+            "capacity": saved["stock"]["cpu"]["capacity"]}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--jar", required=True)
@@ -111,6 +129,7 @@ def main():
     results = [
         partial(args.jar, root / "torn-release"),
         claim(args.jar, root / "forced-claim"),
+        increment(args.jar, root / "forced-increment"),
         worker(args.jar, root / "worker-before", "BEFORE_APPEND", 80, "INTERRUPTED"),
         worker(args.jar, root / "worker-after", "AFTER_FORCE", 82, "SUCCEEDED"),
     ]

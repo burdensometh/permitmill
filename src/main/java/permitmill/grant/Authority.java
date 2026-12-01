@@ -1,5 +1,6 @@
 package permitmill.grant;
 
+import permitmill.inventory.Increment;
 import permitmill.inventory.Ledger;
 import permitmill.inventory.Units;
 import permitmill.journal.Batch;
@@ -41,10 +42,13 @@ public final class Authority implements AutoCloseable {
     }
 
     public record Audit(long now, Journal.Metadata journal, Map<String, Ledger.Resource> inventory,
-                        Map<String, Map<String, Ledger.Quota>> quotas, List<Long> waiting, List<Offer> offers, List<Lease> leases,
+                        Map<String, Ledger.Stock> stocks,
+                        Map<String, Map<String, Ledger.Quota>> quotas, List<Increment> increments,
+                        List<Long> waiting, List<Offer> offers, List<Lease> leases,
                         List<Attempt> attempts, int receipts) {
         private Audit withJournal(Journal.Metadata metadata) {
-            return new Audit(now, metadata, inventory, quotas, waiting, offers, leases, attempts, receipts);
+            return new Audit(now, metadata, inventory, stocks, quotas, increments, waiting, offers, leases, attempts,
+                receipts);
         }
     }
 
@@ -138,12 +142,31 @@ public final class Authority implements AutoCloseable {
 
     public synchronized void capacity(String name, long quantity) throws IOException {
         transact(Operation.CAPACITY, tx -> {
-            var previous = tx.state.ledger.info(name);
-            if (previous == null || previous.capacity() != quantity) {
+            var previous = tx.state.ledger.stock(name, tx.time);
+            if (previous == null || previous.resident() != quantity) {
                 tx.add(new Event.Capacity(name, quantity));
             }
             tx.schedule();
             return null;
+        });
+    }
+
+    public synchronized Increment increment(String key, String resource, long quantity, long duration) throws IOException {
+        Ticket.checkDuration(duration);
+        return transact(Operation.INCREMENT, tx -> {
+            Increment previous = tx.state.ledger.increment(key);
+            if (previous != null) {
+                if (!previous.matches(resource, quantity, duration)) {
+                    throw ApiFailure.conflict("increment key was already used with different parameters");
+                }
+                return previous;
+            }
+            if (!tx.state.ledger.has(resource)) {
+                throw new IllegalArgumentException("unconfigured resource: " + resource);
+            }
+            tx.add(new Event.Increment(key, resource, quantity, Math.addExact(tx.time, duration)));
+            tx.schedule();
+            return tx.state.ledger.increment(key);
         });
     }
 
@@ -339,7 +362,8 @@ public final class Authority implements AutoCloseable {
 
     private static Audit snapshot(AuthorityState state, long time, Journal.Metadata metadata) {
         state.verify(time);
-        return new Audit(time, metadata, state.ledger.snapshot(), state.ledger.quotaSnapshot(),
+        return new Audit(time, metadata, state.ledger.snapshot(time), state.ledger.stocks(time),
+            state.ledger.quotaSnapshot(), state.ledger.increments(),
             state.queue.waiting().stream().map(Ticket::id).toList(), state.offers.current(),
             state.leases.history(), state.attempts.history(), state.leases.receiptCount());
     }
@@ -400,6 +424,10 @@ public final class Authority implements AutoCloseable {
         }
 
         void sweep(boolean promote) {
+            var expiredIncrements = state.ledger.incrementsDue(time);
+            for (String key : expiredIncrements) {
+                add(new Event.ExpireIncrement(key));
+            }
             var expiredOffers = state.offers.due(time);
             for (long id : expiredOffers) {
                 add(new Event.DropOffer(id));
@@ -408,7 +436,7 @@ public final class Authority implements AutoCloseable {
             for (long term : expiredLeases) {
                 closeLease(term, Lease.End.EXPIRED, "");
             }
-            if (promote && (!expiredOffers.isEmpty() || !expiredLeases.isEmpty())) {
+            if (promote && (!expiredIncrements.isEmpty() || !expiredOffers.isEmpty() || !expiredLeases.isEmpty())) {
                 schedule();
             }
         }
@@ -416,7 +444,7 @@ public final class Authority implements AutoCloseable {
         void schedule() {
             // Evaluate candidates against the diminishing quantity, following priority then ticket ID.
             for (Ticket ticket : state.queue.waiting()) {
-                if (WaitingRoom.eligible(state.ledger, ticket)) {
+                if (WaitingRoom.eligible(state.ledger, ticket, time)) {
                     long deadline = Math.addExact(time, offerWindow);
                     add(new Event.Reserve(new Offer(ticket.id(), time, deadline)));
                 }

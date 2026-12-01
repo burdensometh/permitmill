@@ -39,13 +39,18 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | POST | `/v1/leases/{term}/work` | `payload` | Controlled child attempt |
 | GET | `/v1/attempts/{id}` | | Attempt result and proof |
 | POST | `/v1/admin/capacity` | `resource`, `quantity` | Updated audited stock |
+| POST | `/v1/admin/increment` | `key`, `resource`, `quantity`, `duration` | Durable temporary capacity increment |
 | POST | `/v1/admin/quota` | `tenant`, `resource`, `limit` | Updated audited stock and quotas |
 | POST | `/v1/admin/revoke` | `term`, `key`, `reason` | Durable administrator revocation receipt |
-| GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases and attempts |
+| GET | `/v1/admin/audit` | | Stock, increments, waiting order, offers, leases and attempts |
 
 A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
 
+An administrator can register a temporary capacity increment with `POST /v1/admin/increment`: `key` names it, `quantity` is added to the resource's available stock immediately, and `duration` fixes its own exclusive deadline. Registration is a durable operation, so the same `key` with the same `resource`, `quantity` and `duration` replays the stored record and never adds units twice; reusing the key with different arguments conflicts. A resident `POST /v1/admin/capacity` update changes only the resident amount and never overwrites a live increment, so total capacity is the resident amount plus the live increments. Each increment ends at its own deadline: it stops granting new reservations but does not revoke units already offered or leased, so debt can appear when occupied work outlives the increment. The journal replays every increment with the deadline recorded at registration, so a reopen (or an offline `verify`) still settles it against its original deadline even when the clock has moved past it.
+
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
+
+The audit response reports each resource under `inventory` as the effective `capacity` (resident plus live increments), `occupied`, `available` and `debt`. The parallel `stock` map splits that into `resident` capacity, remaining `increments`, and the combined `capacity`, `occupied`, `available` and `debt`, so the resident amount, the increment total and the resulting debt can be reconciled. The `increments` list shows every registered key with its `resource`, `quantity`, `registeredAt`, `expiresAt` and a `status` of `ACTIVE` or `EXPIRED` evaluated at the audit time.
 
 The only worker action is a fixed Java subprocess that returns the SHA-256 digest of the attempt identifier and input. An accepted result settles the lease and frees the capacity in the same durable transaction. An expired, released or administratively revoked term fences its pending work. Reopening marks previously started but unsettled work interrupted if its lease is still active. That lease may be released explicitly or expire. The authority keeps bounded in-memory ticket and action history over one v1 journal.
 

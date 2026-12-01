@@ -155,6 +155,10 @@ class Running:
     def capacity(self, resource, quantity):
         return self.request("admin", "/v1/admin/capacity", {"resource": resource, "quantity": quantity})
 
+    def increment(self, key, resource, quantity, duration):
+        return self.request("admin", "/v1/admin/increment",
+                            {"key": key, "resource": resource, "quantity": quantity, "duration": duration})
+
     def quota(self, tenant, resource, limit):
         return self.request("admin", "/v1/admin/quota", {"tenant": tenant, "resource": resource, "limit": limit})
 

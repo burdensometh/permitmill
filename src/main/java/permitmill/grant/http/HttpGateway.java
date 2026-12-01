@@ -31,6 +31,7 @@ public final class HttpGateway implements AutoCloseable {
     private static final Set<String> RELEASE = Set.of("key");
     private static final Set<String> START = Set.of("payload");
     private static final Set<String> CAPACITY = Set.of("resource", "quantity");
+    private static final Set<String> INCREMENT = Set.of("key", "resource", "quantity", "duration");
     private static final Set<String> QUOTA = Set.of("tenant", "resource", "limit");
     private static final Set<String> REVOKE = Set.of("term", "key", "reason");
     private static final Set<String> CLOCK = Set.of("millis");
@@ -209,6 +210,14 @@ public final class HttpGateway implements AutoCloseable {
                 Form form = Form.read(exchange, CAPACITY);
                 authority.capacity(form.required("resource"), form.number("quantity", 0, Units.MAX_QUANTITY));
                 yield ok(Representation.audit(authority.audit()));
+            }
+            case "increment" -> {
+                method(exchange, "POST");
+                Form form = Form.read(exchange, INCREMENT);
+                var increment = authority.increment(form.required("key"), form.required("resource"),
+                    form.number("quantity", 1, Units.MAX_QUANTITY),
+                    form.number("duration", Ticket.MIN_DURATION, Ticket.MAX_DURATION));
+                yield ok(Representation.increment(increment, increment.registeredAt()));
             }
             case "quota" -> {
                 method(exchange, "POST");

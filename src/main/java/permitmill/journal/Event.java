@@ -6,8 +6,15 @@ import permitmill.queue.Ticket;
 import permitmill.worker.Attempt;
 
 public sealed interface Event permits Event.Capacity, Event.Submit, Event.Reserve, Event.Claim,
-        Event.DropOffer, Event.Renew, Event.EndLease, Event.StartWork, Event.FinishWork, Event.Quota, Event.Revoke {
+        Event.DropOffer, Event.Renew, Event.EndLease, Event.StartWork, Event.FinishWork, Event.Quota, Event.Revoke,
+        Event.Increment, Event.ExpireIncrement {
     record Capacity(String resource, long quantity) implements Event {
+    }
+
+    record Increment(String key, String resource, long quantity, long expiresAt) implements Event {
+    }
+
+    record ExpireIncrement(String key) implements Event {
     }
 
     record Quota(String tenant, String resource, long limit) implements Event {

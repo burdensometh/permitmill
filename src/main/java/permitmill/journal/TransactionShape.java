@@ -18,6 +18,7 @@ final class TransactionShape {
                 continue;
             }
             if (event instanceof Event.DropOffer
+                    || event instanceof Event.ExpireIncrement
                     || event instanceof Event.EndLease end && end.reason() == Lease.End.EXPIRED) {
                 if (hasMutation || offered) {
                     invalid("expiry sweep should precede mutations and offers");
@@ -50,6 +51,8 @@ final class TransactionShape {
         return switch (event) {
             case Event.Capacity ignored -> Batch.Operation.CAPACITY;
             case Event.Quota ignored -> Batch.Operation.QUOTA;
+            case Event.Increment ignored -> Batch.Operation.INCREMENT;
+            case Event.ExpireIncrement ignored -> throw new IllegalStateException("increment expiry is an auxiliary event");
             case Event.Submit ignored -> Batch.Operation.SUBMIT;
             case Event.Claim ignored -> Batch.Operation.CLAIM;
             case Event.Renew ignored -> Batch.Operation.RENEW;

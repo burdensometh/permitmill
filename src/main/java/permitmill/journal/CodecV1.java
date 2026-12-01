@@ -74,6 +74,17 @@ final class CodecV1 {
                 text(out, quota.resource());
                 out.writeLong(quota.limit());
             }
+            case Event.Increment increment -> {
+                out.writeByte(12);
+                text(out, increment.key());
+                text(out, increment.resource());
+                out.writeLong(increment.quantity());
+                out.writeLong(increment.expiresAt());
+            }
+            case Event.ExpireIncrement expiry -> {
+                out.writeByte(13);
+                text(out, expiry.key());
+            }
             case Event.Submit submitted -> {
                 out.writeByte(2);
                 Ticket ticket = submitted.ticket();
@@ -150,6 +161,8 @@ final class CodecV1 {
             case 9 -> new Event.FinishWork(input.readLong(), outcome(input.readUnsignedByte()), text(input));
             case 10 -> new Event.Quota(text(input), text(input), input.readLong());
             case 11 -> new Event.Revoke(input.readLong(), text(input), text(input));
+            case 12 -> new Event.Increment(text(input), text(input), input.readLong(), input.readLong());
+            case 13 -> new Event.ExpireIncrement(text(input));
             default -> throw new IOException("unknown event type");
         };
     }
@@ -213,6 +226,8 @@ final class CodecV1 {
             case REOPEN -> 9;
             case QUOTA -> 10;
             case REVOKE -> 11;
+            case INCREMENT -> 12;
+            case EXPIRE_INCREMENT -> 13;
         };
     }
 
@@ -229,6 +244,8 @@ final class CodecV1 {
             case 9 -> Batch.Operation.REOPEN;
             case 10 -> Batch.Operation.QUOTA;
             case 11 -> Batch.Operation.REVOKE;
+            case 12 -> Batch.Operation.INCREMENT;
+            case 13 -> Batch.Operation.EXPIRE_INCREMENT;
             default -> throw new IOException("unknown operation");
         };
     }

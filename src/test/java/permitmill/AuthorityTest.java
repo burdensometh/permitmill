@@ -36,6 +36,9 @@ public final class AuthorityTest {
         run("absolute expiry, renew key and term fencing", AuthorityTest::expiry);
         run("offer expiry hands off exactly once", AuthorityTest::offerExpiry);
         run("lease expiry during capacity update obeys new limit", AuthorityTest::expiryOnShrink);
+        run("temporary increments are keyed and expire on their own deadline", AuthorityTest::increments);
+        run("capacity changes never revoke live increments", AuthorityTest::incrementsSurviveCapacityChange);
+        run("increments hand off at deadline without revoking reservations", AuthorityTest::incrementHandoff);
         run("worker authorization, outcome and replay", AuthorityTest::worker);
         run("active work interrupted by reopen", AuthorityTest::interrupted);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
@@ -118,6 +121,104 @@ public final class AuthorityTest {
             equal(1, authority.audit().leases().size());
             equal(1L, authority.audit().inventory().get("cpu").occupied());
         }
+    }
+
+    private static void increments(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        int[] flushes = {0};
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 0);
+            equal(0L, authority.audit().inventory().get("cpu").capacity());
+            var first = authority.increment("bonus", "cpu", 2, 50);
+            equal(150L, first.expiresAt());
+            equal(2L, authority.audit().inventory().get("cpu").capacity());
+            equal(2L, authority.audit().inventory().get("cpu").available());
+            var stock = authority.audit().stocks().get("cpu");
+            equal(0L, stock.resident());
+            equal(2L, stock.increments());
+            equal(2L, stock.capacity());
+            // Same key and arguments replays the stored entry without adding units again.
+            long before = authority.audit().journal().seq();
+            equal(first, authority.increment("bonus", "cpu", 2, 50));
+            equal(2L, authority.audit().inventory().get("cpu").capacity());
+            equal(before, authority.audit().journal().seq());
+            rejects(ApiFailure.class, () -> authority.increment("bonus", "cpu", 3, 50));
+            rejects(ApiFailure.class, () -> authority.increment("bonus", "cpu", 2, 51));
+            rejects(IllegalArgumentException.class, () -> authority.increment("other", "absent", 1, 50));
+            rejects(IllegalArgumentException.class, () -> authority.increment("zero", "cpu", 0, 50));
+            // The increment is live until its exclusive deadline.
+            clock.advanceTo(149);
+            equal(2L, authority.audit().inventory().get("cpu").capacity());
+            equal(first, authority.increment("bonus", "cpu", 2, 50));
+            clock.advanceTo(150);
+            var expired = authority.audit();
+            equal(0L, expired.inventory().get("cpu").capacity());
+            equal(0L, expired.stocks().get("cpu").increments());
+            equal("EXPIRED", expired.increments().getFirst().active() ? "ACTIVE" : "EXPIRED");
+        }
+        try (var again = open(file, new FixtureClock(150))) {
+            equal(0L, again.audit().inventory().get("cpu").capacity());
+            // The keyed retry replays the stored record and does not add units back.
+            var replayed = again.increment("bonus", "cpu", 2, 50);
+            equal(150L, replayed.expiresAt());
+            equal(false, replayed.active());
+            equal(0L, again.audit().inventory().get("cpu").capacity());
+            rejects(ApiFailure.class, () -> again.increment("bonus", "cpu", 3, 50));
+        }
+    }
+
+    private static void incrementsSurviveCapacityChange(Path file) throws Exception {
+        var clock = new FixtureClock(10);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            authority.increment("spike", "cpu", 2, 100);
+            equal(3L, authority.audit().inventory().get("cpu").capacity());
+            // A resident capacity update does not overwrite the live increment.
+            authority.capacity("cpu", 0);
+            var stock = authority.audit().stocks().get("cpu");
+            equal(0L, stock.resident());
+            equal(2L, stock.increments());
+            equal(2L, stock.capacity());
+            authority.capacity("cpu", 5);
+            equal(5L, authority.audit().stocks().get("cpu").resident());
+            equal(7L, authority.audit().inventory().get("cpu").capacity());
+            // A resident update at the increment's deadline settles the sweep first, then applies the new total.
+            clock.advanceTo(110);
+            authority.capacity("cpu", 4);
+            var settled = authority.audit().stocks().get("cpu");
+            equal(4L, settled.resident());
+            equal(0L, settled.increments());
+            equal(4L, settled.capacity());
+        }
+        var replay = Authority.inspect(file);
+        equal(false, replay.increments().getFirst().active());
+        equal(4L, replay.inventory().get("cpu").capacity());
+    }
+
+    private static void incrementHandoff(Path file) throws Exception {
+        var clock = new FixtureClock(0);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 0);
+            authority.increment("window", "cpu", 1, 20);
+            var first = request(authority, "a", "first", "cpu=1", 0, 100);
+            equal(Ticket.Stage.OFFERED, first.ticket().stage());
+            var lease = authority.claim("a", 1).lease();
+            // The reservation survives the increment; the deadline only ends future grants.
+            clock.advanceTo(20);
+            var snapshot = authority.audit();
+            equal(0L, snapshot.inventory().get("cpu").capacity());
+            equal(1L, snapshot.inventory().get("cpu").occupied());
+            equal(1L, snapshot.inventory().get("cpu").debt());
+            equal(Lease.End.ACTIVE, authority.lease("a", lease.term()).end());
+            var next = request(authority, "b", "next", "cpu=1", 0, 100);
+            equal(Ticket.Stage.WAITING, next.ticket().stage());
+            authority.release("a", lease.term(), "done");
+            equal(0L, authority.audit().inventory().get("cpu").debt());
+            equal(Ticket.Stage.WAITING, authority.request("b", 2).ticket().stage());
+        }
+        var replay = Authority.inspect(file);
+        equal(1, replay.increments().size());
+        equal(false, replay.increments().getFirst().active());
     }
 
     private static void quota(Path file) throws Exception {

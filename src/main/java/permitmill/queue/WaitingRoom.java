@@ -76,12 +76,12 @@ public final class WaitingRoom {
         return List.copyOf(result);
     }
 
-    public Ticket nextEligible(Ledger ledger) {
-        return waiting().stream().filter(ticket -> eligible(ledger, ticket)).findFirst().orElse(null);
+    public Ticket nextEligible(Ledger ledger, long now) {
+        return waiting().stream().filter(ticket -> eligible(ledger, ticket, now)).findFirst().orElse(null);
     }
 
-    public static boolean eligible(Ledger ledger, Ticket ticket) {
-        return ledger.canReserve(ticket.tenant(), ticket.requested());
+    public static boolean eligible(Ledger ledger, Ticket ticket, long now) {
+        return ledger.canReserve(ticket.tenant(), ticket.requested(), now);
     }
 
     public Map<Long, Ticket> all() {

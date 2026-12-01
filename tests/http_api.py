@@ -68,12 +68,53 @@ def scenarios(jar, directory):
     print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation and audited occupancy")
 
 
+def temporary_increments(jar, directory):
+    with Fixture(jar, directory) as fixture:
+        with fixture.open("increment", clock=1000) as service:
+            service.request("alpha", "/v1/admin/increment", expected=403)
+            service.request("admin", "/v1/admin/increment", {"key": "burst", "resource": "absent", "quantity": 1,
+                                                            "duration": 100}, expected=400)
+            service.capacity("cpu", 0)
+            registered = service.increment("burst", "cpu", 2, 100)
+            assert registered["expiresAt"] == 1100 and registered["status"] == "ACTIVE"
+            stock = service.audit()["stock"]["cpu"]
+            assert stock == {"capacity": 2, "resident": 0, "increments": 2, "occupied": 0, "available": 2, "debt": 0}
+            # The same key and arguments replay without adding units; different arguments conflict.
+            assert service.increment("burst", "cpu", 2, 100) == registered
+            service.request("admin", "/v1/admin/increment", {"key": "burst", "resource": "cpu", "quantity": 3,
+                                                            "duration": 100}, expected=409)
+            held = service.submit("alpha", "held", "cpu=2", duration=200)
+            assert held["stage"] == "OFFERED"
+            lease = service.claim("alpha", held["id"])
+            # A resident capacity change never overwrites the live increment.
+            assert service.capacity("cpu", 1)["stock"]["cpu"]["capacity"] == 3
+        with fixture.open("increment-handoff", clock=1100) as service:
+            after = service.audit()
+            assert after["stock"]["cpu"]["increments"] == 0
+            assert after["stock"]["cpu"]["occupied"] == 2
+            assert after["stock"]["cpu"]["capacity"] == 1
+            assert after["stock"]["cpu"]["debt"] == 1
+            assert after["increments"][0]["status"] == "EXPIRED"
+            assert service.view("alpha", held["id"])["lease"] == lease
+            waiting = service.submit("beta", "waiting", "cpu=1")
+            assert waiting["stage"] == "WAITING"
+            service.release("alpha", lease["term"], "done")
+            assert service.view("beta", waiting["id"])["stage"] == "OFFERED"
+            assert service.audit()["stock"]["cpu"]["debt"] == 0
+        replay = fixture.verify("increment-verify")
+        assert replay["increments"][0]["status"] == "EXPIRED"
+        assert replay["stock"]["cpu"]["capacity"] == 1
+    print("PASS temporary keyed increments, capacity-change isolation, deadline handoff and audited reconciliation")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--jar", required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="permitmill-http-") as directory:
-        scenarios(args.jar, directory)
+        root = pathlib.Path(directory)
+        scenarios(args.jar, root / "lifecycle")
+        temporary_increments(args.jar, root / "increments")
 
 
 if __name__ == "__main__":

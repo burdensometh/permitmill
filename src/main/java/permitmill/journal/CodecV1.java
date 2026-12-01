@@ -84,6 +84,7 @@ final class CodecV1 {
                 out.writeInt(ticket.priority());
                 out.writeLong(ticket.duration());
                 out.writeLong(ticket.enqueuedAt());
+                out.writeByte(laneCode(ticket.lane()));
             }
             case Event.Reserve reserved -> {
                 out.writeByte(3);
@@ -140,7 +141,8 @@ final class CodecV1 {
         return switch (input.readUnsignedByte()) {
             case 1 -> new Event.Capacity(text(input), input.readLong());
             case 2 -> new Event.Submit(new Ticket(input.readLong(), text(input), text(input),
-                vector(input), input.readInt(), input.readLong(), input.readLong(), Ticket.Stage.WAITING));
+                vector(input), input.readInt(), input.readLong(), input.readLong(), lane(input.readUnsignedByte()),
+                Ticket.Stage.WAITING));
             case 3 -> new Event.Reserve(new Offer(input.readLong(), input.readLong(), input.readLong()));
             case 4 -> new Event.Claim(input.readLong(), input.readLong(), input.readLong());
             case 5 -> new Event.DropOffer(input.readLong());
@@ -198,6 +200,21 @@ final class CodecV1 {
             previous = name;
         }
         return new Units(amounts);
+    }
+
+    private static int laneCode(Ticket.Lane value) {
+        return switch (value) {
+            case REGULAR -> 0;
+            case FAST -> 1;
+        };
+    }
+
+    private static Ticket.Lane lane(int code) throws IOException {
+        return switch (code) {
+            case 0 -> Ticket.Lane.REGULAR;
+            case 1 -> Ticket.Lane.FAST;
+            default -> throw new IOException("unknown request lane");
+        };
     }
 
     private static int operationCode(Batch.Operation value) {

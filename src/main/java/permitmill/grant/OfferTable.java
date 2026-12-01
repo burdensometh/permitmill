@@ -1,6 +1,7 @@
 package permitmill.grant;
 
 import permitmill.inventory.Ledger;
+import permitmill.queue.LaneUsage;
 import permitmill.queue.Ticket;
 import permitmill.queue.WaitingRoom;
 
@@ -42,14 +43,14 @@ final class OfferTable {
         return expired;
     }
 
-    void reserve(Offer offer, long now, WaitingRoom queue, Ledger ledger) {
+    void reserve(Offer offer, long now, WaitingRoom queue, Ledger ledger, LaneUsage lanes) {
         Ticket ticket = queue.require(offer.ticketId());
         long window = offer.expiresAt() - offer.offeredAt();
         if (ticket.stage() != Ticket.Stage.WAITING || now != offer.offeredAt()
                 || window > Authority.MAX_OFFER_MILLIS || byTicket.containsKey(ticket.id())) {
             throw new IllegalStateException("ineligible offer");
         }
-        Ticket first = queue.nextEligible(ledger);
+        Ticket first = queue.nextEligible(ledger, lanes);
         if (!ticket.equals(first)) {
             throw new IllegalStateException("offer violates eligible queue order");
         }

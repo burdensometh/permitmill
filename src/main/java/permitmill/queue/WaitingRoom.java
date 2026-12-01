@@ -10,7 +10,9 @@ import java.util.List;
 import java.util.Map;
 
 public final class WaitingRoom {
-    public static final Comparator<Ticket> ORDER = Comparator.comparingInt(Ticket::priority).reversed()
+    /** Fast lane first; within a lane, higher priority then lower ticket id. */
+    public static final Comparator<Ticket> ORDER = Comparator.comparing(Ticket::lane)
+        .thenComparing(Comparator.comparingInt(Ticket::priority).reversed())
         .thenComparingLong(Ticket::id);
 
     private final LinkedHashMap<Long, Ticket> tickets;
@@ -76,12 +78,12 @@ public final class WaitingRoom {
         return List.copyOf(result);
     }
 
-    public Ticket nextEligible(Ledger ledger) {
-        return waiting().stream().filter(ticket -> eligible(ledger, ticket)).findFirst().orElse(null);
+    public Ticket nextEligible(Ledger ledger, LaneUsage lanes) {
+        return waiting().stream().filter(ticket -> eligible(ledger, lanes, ticket)).findFirst().orElse(null);
     }
 
-    public static boolean eligible(Ledger ledger, Ticket ticket) {
-        return ledger.canReserve(ticket.tenant(), ticket.requested());
+    public static boolean eligible(Ledger ledger, LaneUsage lanes, Ticket ticket) {
+        return lanes.admits(ticket) && ledger.canReserve(ticket.tenant(), ticket.requested());
     }
 
     public Map<Long, Ticket> all() {

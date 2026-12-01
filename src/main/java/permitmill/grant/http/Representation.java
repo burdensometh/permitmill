@@ -22,7 +22,7 @@ public final class Representation {
         var ticket = view.ticket();
         return object("id", ticket.id(), "tenant", ticket.tenant(), "key", ticket.key(), "units", ticket.requested().amounts(),
             "priority", ticket.priority(), "durationMillis", ticket.duration(), "enqueuedAt", ticket.enqueuedAt(),
-            "stage", ticket.stage().name(), "offer", offer(view.offer()), "lease", lease(view.lease()),
+            "lane", ticket.lane().name(), "stage", ticket.stage().name(), "offer", offer(view.offer()), "lease", lease(view.lease()),
             "attempt", attempt(view.attempt()));
     }
 

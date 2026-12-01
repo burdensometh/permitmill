@@ -35,6 +35,7 @@ public final class AuthorityTest {
         run("release receipts survive reopens", AuthorityTest::receipts);
         run("absolute expiry, renew key and term fencing", AuthorityTest::expiry);
         run("offer expiry hands off exactly once", AuthorityTest::offerExpiry);
+        run("fast lane quota, claim keeps count, backfill order and reopen", AuthorityTest::fastLane);
         run("lease expiry during capacity update obeys new limit", AuthorityTest::expiryOnShrink);
         run("worker authorization, outcome and replay", AuthorityTest::worker);
         run("active work interrupted by reopen", AuthorityTest::interrupted);
@@ -206,6 +207,60 @@ public final class AuthorityTest {
         }
     }
 
+    private static void fastLane(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 3);
+            // The first fast-lane ticket takes the tenant's only lane slot.
+            equal(Ticket.Stage.OFFERED, request(authority, "a", "f1", "cpu=1", 0, 200, Ticket.Lane.FAST).ticket().stage());
+            equal(Ticket.Stage.WAITING, request(authority, "a", "f2", "cpu=1", 5, 200, Ticket.Lane.FAST).ticket().stage());
+            equal(Ticket.Stage.WAITING, request(authority, "a", "f3", "cpu=1", 9, 200, Ticket.Lane.FAST).ticket().stage());
+            // Another tenant has its own lane slot, and the regular lane is unaffected.
+            equal(Ticket.Stage.OFFERED, request(authority, "b", "g1", "cpu=1", 0, 200, Ticket.Lane.FAST).ticket().stage());
+            equal(Ticket.Stage.OFFERED, request(authority, "a", "r1", "cpu=1", 100, 200).ticket().stage());
+            equal(Ticket.Stage.WAITING, request(authority, "b", "r2", "cpu=1", 100, 200).ticket().stage());
+            equal(Ticket.Stage.WAITING, request(authority, "c", "g3", "cpu=1", 0, 200, Ticket.Lane.FAST).ticket().stage());
+            equal(List.of(3L, 2L, 7L, 6L), authority.audit().waiting());
+            // The lane is part of the request key's idempotent parameters.
+            rejects(ApiFailure.class, () -> request(authority, "a", "f1", "cpu=1", 0, 200));
+            equal(Ticket.Stage.OFFERED, request(authority, "a", "f1", "cpu=1", 0, 200, Ticket.Lane.FAST).ticket().stage());
+            // Claiming the offer keeps the tenant's lane count unchanged.
+            authority.claim("a", 1);
+            equal(Ticket.Stage.WAITING, authority.request("a", 2).ticket().stage());
+            authority.claim("b", 4);
+            authority.claim("a", 5);
+            // A freed unit goes to the fast lane before a higher-priority regular ticket.
+            authority.release("a", 3, "rel");
+            equal(Ticket.Stage.OFFERED, authority.request("c", 7).ticket().stage());
+            equal(Ticket.Stage.WAITING, authority.request("b", 6).ticket().stage());
+            // An ended tenure backfills the lane by the original priority, not by arrival.
+            authority.release("a", 1, "rel2");
+            equal(Ticket.Stage.OFFERED, authority.request("a", 3).ticket().stage());
+            equal(Ticket.Stage.WAITING, authority.request("a", 2).ticket().stage());
+            authority.claim("a", 3);
+            equal(Ticket.Stage.WAITING, request(authority, "a", "f4", "cpu=1", 1, 200, Ticket.Lane.FAST).ticket().stage());
+            // Tenure expiry backfills the lane slot in the same order.
+            clock.advanceTo(300);
+            equal(Ticket.Stage.OFFERED, authority.request("a", 2).ticket().stage());
+            equal(Ticket.Stage.WAITING, authority.request("a", 8).ticket().stage());
+            equal(Ticket.Stage.OFFERED, authority.request("b", 6).ticket().stage());
+            equal(Ticket.Stage.OFFER_EXPIRED, authority.request("c", 7).ticket().stage());
+            // An expiring offer frees the lane slot for the next waiting lane ticket.
+            clock.advanceTo(320);
+            equal(Ticket.Stage.OFFERED, authority.request("a", 8).ticket().stage());
+            equal(Ticket.Stage.OFFER_EXPIRED, authority.request("a", 2).ticket().stage());
+        }
+        try (var again = open(file, clock)) {
+            // Reopen keeps the same lane accounting and refill order.
+            equal(Ticket.Stage.OFFERED, again.request("a", 8).ticket().stage());
+            equal(Ticket.Stage.WAITING, request(again, "a", "f5", "cpu=1", 0, 200, Ticket.Lane.FAST).ticket().stage());
+            clock.advanceTo(340);
+            equal(Ticket.Stage.OFFERED, again.request("a", 9).ticket().stage());
+            equal(Ticket.Stage.OFFER_EXPIRED, again.request("a", 8).ticket().stage());
+        }
+        equal(List.of(), Authority.inspect(file).waiting());
+    }
+
     private static void expiryOnShrink(Path file) throws Exception {
         var clock = new FixtureClock(10);
         try (var authority = open(file, clock)) {
@@ -297,7 +352,12 @@ public final class AuthorityTest {
 
     private static Authority.RequestView request(Authority authority, String tenant, String key,
                                                  String resources, int priority, long ttl) throws IOException {
-        return authority.submit(tenant, key, Units.parse(resources), priority, ttl);
+        return authority.submit(tenant, key, Units.parse(resources), priority, ttl, Ticket.Lane.REGULAR);
+    }
+
+    private static Authority.RequestView request(Authority authority, String tenant, String key, String resources,
+                                                 int priority, long ttl, Ticket.Lane lane) throws IOException {
+        return authority.submit(tenant, key, Units.parse(resources), priority, ttl, lane);
     }
 
     private static void run(String name, Scenario scenario) throws Exception {

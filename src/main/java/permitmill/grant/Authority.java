@@ -92,13 +92,13 @@ public final class Authority implements AutoCloseable {
         }
     }
 
-    public synchronized RequestView submit(String tenant, String key, Units requested, int priority, long duration)
-            throws IOException {
+    public synchronized RequestView submit(String tenant, String key, Units requested, int priority, long duration,
+                                           Ticket.Lane lane) throws IOException {
         var identity = new Ticket.RequestKey(tenant, key);
         return transact(Operation.SUBMIT, tx -> {
             Ticket existing = tx.state.queue.get(identity);
             if (existing != null) {
-                if (!existing.matches(requested, priority, duration)) {
+                if (!existing.matches(requested, priority, duration, lane)) {
                     throw ApiFailure.conflict("request key was already used with different parameters");
                 }
                 return tx.view(existing.id());
@@ -108,7 +108,8 @@ public final class Authority implements AutoCloseable {
             }
             tx.state.ledger.requireKnown(requested);
             long id = tx.state.queue.nextId();
-            tx.add(new Event.Submit(new Ticket(id, tenant, key, requested, priority, duration, tx.time, Ticket.Stage.WAITING)));
+            tx.add(new Event.Submit(new Ticket(id, tenant, key, requested, priority, duration, tx.time, lane,
+                Ticket.Stage.WAITING)));
             tx.schedule();
             return tx.view(id);
         });
@@ -414,9 +415,9 @@ public final class Authority implements AutoCloseable {
         }
 
         void schedule() {
-            // Evaluate candidates against the diminishing quantity, following priority then ticket ID.
+            // Evaluate candidates against the diminishing quantity, following lane, priority then ticket ID.
             for (Ticket ticket : state.queue.waiting()) {
-                if (WaitingRoom.eligible(state.ledger, ticket)) {
+                if (WaitingRoom.eligible(state.ledger, state.laneUsage(), ticket)) {
                     long deadline = Math.addExact(time, offerWindow);
                     add(new Event.Reserve(new Offer(ticket.id(), time, deadline)));
                 }

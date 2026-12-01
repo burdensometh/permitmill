@@ -29,7 +29,7 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | Method | Route | Form | Result |
 | --- | --- | --- | --- |
 | GET | `/health` | | Readiness and journal version |
-| POST | `/v1/requests` | `key`, `units`, `duration`, optional `priority` | Request and any current offer |
+| POST | `/v1/requests` | `key`, `units`, `duration`, optional `priority`, optional `lane` | Request and any current offer |
 | GET | `/v1/requests/{id}` | | Current request, offer, lease and attempt |
 | POST | `/v1/requests/{id}/claim` | | Issued term, or the same term on retry |
 | GET | `/v1/leases/{term}` | | Lease and terminal outcome |
@@ -43,7 +43,7 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | POST | `/v1/admin/revoke` | `term`, `key`, `reason` | Durable administrator revocation receipt |
 | GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases and attempts |
 
-A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
+A vector such as `cpu=2,io=1` is reserved in full. A request may select the fast lane with `lane=fast`; the default `regular` lane needs no field, and the lane is part of the request key's replayed parameters. The scheduler offers fast-lane tickets before regular-lane tickets; within a lane it considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. Each tenant has a fast-lane concurrency limit of one, counted as the tenant's unclaimed fast-lane offers plus its still-active fast-lane leases, so claiming an offer does not change the count. A fast-lane ticket whose tenant's lane is full keeps waiting, while other tenants with a free lane slot and regular-lane tickets can still be offered. When a fast-lane offer expires or a fast-lane lease ends, the freed slot is refilled in the same priority and ticket order, and a reopen follows that order as well. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
 

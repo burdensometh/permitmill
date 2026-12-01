@@ -62,10 +62,30 @@ def scenarios(jar, directory):
             proof = service.request("beta", f"/v1/leases/{to_revoke['term']}/proof")
             assert proof["heldUnits"] == {} and proof["lease"]["outcome"] == "REVOKED"
             assert service.action("beta", attempt["id"])["outcome"] == "FENCED"
+            service.capacity("cpu", 2)
+            lane1 = service.request("alpha", "/v1/requests",
+                                    {"key": "lane-1", "units": "cpu=1", "duration": 100, "lane": "fast"})
+            assert lane1["lane"] == "FAST" and lane1["stage"] == "OFFERED"
+            same = service.request("alpha", "/v1/requests",
+                                   {"key": "lane-1", "units": "cpu=1", "duration": 100, "lane": "fast"})
+            assert same["id"] == lane1["id"]
+            service.request("alpha", "/v1/requests", {"key": "lane-1", "units": "cpu=1", "duration": 100}, expected=409)
+            service.request("alpha", "/v1/requests",
+                            {"key": "lane-bad", "units": "cpu=1", "duration": 100, "lane": "turbo"}, expected=400)
+            lane2 = service.request("alpha", "/v1/requests",
+                                    {"key": "lane-2", "units": "cpu=1", "duration": 100, "lane": "fast"})
+            assert lane2["stage"] == "WAITING"
+            peer = service.request("beta", "/v1/requests",
+                                   {"key": "lane-3", "units": "cpu=1", "duration": 100, "lane": "fast"})
+            assert peer["stage"] == "OFFERED"
+            lane_lease = service.claim("alpha", lane1["id"])
+            assert service.view("alpha", lane2["id"])["stage"] == "WAITING"
+            service.release("alpha", lane_lease["term"], "lane-done")
+            assert service.view("alpha", lane2["id"])["stage"] == "OFFERED"
         assert fixture.verify("http-replay")["attempts"][-1]["outcome"] == "FENCED"
         with fixture.open("http-reopen", clock=600) as service:
             assert service.request("admin", "/v1/admin/revoke", revocation) == revoked
-    print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation and audited occupancy")
+    print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation, audited occupancy and fast-lane quota")
 
 
 def main():

@@ -7,9 +7,14 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 
 public record Ticket(long id, String tenant, String key, Units requested, int priority,
-                     long duration, long enqueuedAt, Stage stage) {
+                     long duration, long enqueuedAt, Lane lane, Stage stage) {
     public enum Stage {
         WAITING, OFFERED, CLAIMED, OFFER_EXPIRED
+    }
+
+    /** Scheduling band: fast-lane tickets are offered before regular-lane ones. */
+    public enum Lane {
+        FAST, REGULAR
     }
 
     public static final long MIN_DURATION = 1;
@@ -28,6 +33,7 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
     public Ticket {
         new RequestKey(tenant, key);
         Objects.requireNonNull(requested);
+        Objects.requireNonNull(lane);
         Objects.requireNonNull(stage);
         if (id < 1 || requested.isEmpty() || enqueuedAt < 0) {
             throw new IllegalArgumentException("invalid ticket");
@@ -54,8 +60,9 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
         return new RequestKey(tenant, key);
     }
 
-    public boolean matches(Units vector, int requestedPriority, long requestedDuration) {
-        return requested.equals(vector) && priority == requestedPriority && duration == requestedDuration;
+    public boolean matches(Units vector, int requestedPriority, long requestedDuration, Lane requestedLane) {
+        return requested.equals(vector) && priority == requestedPriority && duration == requestedDuration
+            && lane == requestedLane;
     }
 
     public Ticket changeStage(Stage next) {
@@ -67,7 +74,7 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
         if (!allowed) {
             throw new IllegalStateException("invalid ticket transition from " + stage + " to " + next);
         }
-        return new Ticket(id, tenant, key, requested, priority, duration, enqueuedAt, next);
+        return new Ticket(id, tenant, key, requested, priority, duration, enqueuedAt, lane, next);
     }
 
     public Ledger.Reservation reservation() {

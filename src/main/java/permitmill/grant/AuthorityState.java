@@ -5,6 +5,7 @@ import permitmill.journal.Batch;
 import permitmill.journal.Event;
 import permitmill.lease.Lease;
 import permitmill.lease.LeaseTable;
+import permitmill.queue.LaneUsage;
 import permitmill.queue.Ticket;
 import permitmill.queue.WaitingRoom;
 import permitmill.worker.ActionTable;
@@ -63,7 +64,7 @@ final class AuthorityState {
                 ledger.requireKnown(ticket.requested());
                 queue.submit(ticket);
             }
-            case Event.Reserve reserved -> offers.reserve(reserved.offer(), time, queue, ledger);
+            case Event.Reserve reserved -> offers.reserve(reserved.offer(), time, queue, ledger, laneUsage());
             case Event.Claim claim -> {
                 require(operation == Batch.Operation.CLAIM, "claim operation mismatch");
                 var ticket = offers.accept(claim.ticket(), time, queue, ledger);
@@ -118,6 +119,23 @@ final class AuthorityState {
         attempts.finish(event.attempt(), event.outcome(), event.proof(), time);
     }
 
+    /** Unclaimed fast-lane offers plus still-active fast-lane tenures, per tenant. */
+    LaneUsage laneUsage() {
+        var usage = new LaneUsage();
+        for (Offer offer : offers.current()) {
+            Ticket ticket = queue.require(offer.ticketId());
+            if (ticket.lane() == Ticket.Lane.FAST) {
+                usage.add(ticket.tenant());
+            }
+        }
+        for (Lease lease : leases.history()) {
+            if (lease.active() && queue.require(lease.ticketId()).lane() == Ticket.Lane.FAST) {
+                usage.add(lease.tenant());
+            }
+        }
+        return usage;
+    }
+
     void verify(long time) {
         var reservations = new LinkedHashMap<Long, Ledger.Reservation>();
         for (var offer : offers.current()) {
@@ -145,7 +163,9 @@ final class AuthorityState {
                 && (ticket.stage() == Ticket.Stage.CLAIMED) == claimed.containsKey(ticket.id()), "ticket has no matching offer or lease");
         }
         ledger.verify(reservations);
-        require(queue.nextEligible(ledger) == null, "eligible waiting ticket was never offered");
+        var lanes = laneUsage();
+        lanes.verify();
+        require(queue.nextEligible(ledger, lanes) == null, "eligible waiting ticket was never offered");
         attempts.verify();
         for (var attempt : attempts.history()) {
             Lease lease = leases.require(attempt.term());

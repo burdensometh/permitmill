@@ -26,7 +26,7 @@ import static permitmill.grant.http.Json.object;
 public final class HttpGateway implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(HttpGateway.class.getName());
     private static final Pattern SAFE_PATH = Pattern.compile("/[a-z0-9/-]{1,127}");
-    private static final Set<String> SUBMIT = Set.of("key", "units", "priority", "duration");
+    private static final Set<String> SUBMIT = Set.of("key", "units", "priority", "duration", "lane");
     private static final Set<String> RENEW = Set.of("key", "extension");
     private static final Set<String> RELEASE = Set.of("key");
     private static final Set<String> START = Set.of("payload");
@@ -135,8 +135,9 @@ public final class HttpGateway implements AutoCloseable {
             Form form = Form.read(exchange, SUBMIT);
             int priority = form.optionalInt("priority", 0, Ticket.LOWEST_PRIORITY, Ticket.HIGHEST_PRIORITY);
             long duration = form.number("duration", Ticket.MIN_DURATION, Ticket.MAX_DURATION);
+            Ticket.Lane lane = lane(form.optional("lane", "regular"));
             return ok(Representation.request(authority.submit(tenant, form.required("key"),
-                Units.parse(form.required("units")), priority, duration)));
+                Units.parse(form.required("units")), priority, duration, lane)));
         }
         long id = id(path);
         if (path.length == 4) {
@@ -240,6 +241,14 @@ public final class HttpGateway implements AutoCloseable {
                 yield ok(Representation.audit(snapshot));
             }
             default -> throw notFound();
+        };
+    }
+
+    private static Ticket.Lane lane(String value) {
+        return switch (value) {
+            case "fast" -> Ticket.Lane.FAST;
+            case "regular" -> Ticket.Lane.REGULAR;
+            default -> throw new IllegalArgumentException("unknown lane: " + value);
         };
     }
 

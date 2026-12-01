@@ -31,7 +31,7 @@ public final class Authority implements AutoCloseable {
     private static final int MAX_RUNNING = 32;
     private static final int MAX_RENEW_RECEIPTS = 8192;
 
-    public record RequestView(Ticket ticket, Offer offer, Lease lease, Attempt attempt) {
+    public record RequestView(Ticket ticket, Offer offer, Lease lease, Attempt attempt, Handoff handoff) {
     }
 
     public record OccupancyProof(Lease lease, Units held, Attempt attempt, long effectiveAt, long journalSequence) {
@@ -41,10 +41,11 @@ public final class Authority implements AutoCloseable {
     }
 
     public record Audit(long now, Journal.Metadata journal, Map<String, Ledger.Resource> inventory,
-                        Map<String, Map<String, Ledger.Quota>> quotas, List<Long> waiting, List<Offer> offers, List<Lease> leases,
+                        Map<String, Map<String, Ledger.Quota>> quotas, List<Long> waiting, List<Handoff> handoffs,
+                        List<Offer> offers, List<Lease> leases,
                         List<Attempt> attempts, int receipts) {
         private Audit withJournal(Journal.Metadata metadata) {
-            return new Audit(now, metadata, inventory, quotas, waiting, offers, leases, attempts, receipts);
+            return new Audit(now, metadata, inventory, quotas, waiting, handoffs, offers, leases, attempts, receipts);
         }
     }
 
@@ -180,6 +181,10 @@ public final class Authority implements AutoCloseable {
                 deadline = tx.state.leases.proposedDeadline(lease, tx.time, extension);
             } catch (IllegalArgumentException invalid) {
                 throw ApiFailure.conflict(invalid.getMessage());
+            }
+            long handoff = tx.state.handoffDeadline(term, tx.time);
+            if (handoff >= 0 && deadline > handoff) {
+                throw ApiFailure.conflict("renewal exceeds the handoff deadline for a higher-priority request");
             }
             tx.add(new Event.Renew(term, key, extension, deadline));
             return tx.state.leases.receipt(identity);
@@ -339,8 +344,9 @@ public final class Authority implements AutoCloseable {
 
     private static Audit snapshot(AuthorityState state, long time, Journal.Metadata metadata) {
         state.verify(time);
+        var handoffs = state.handoffs(time);
         return new Audit(time, metadata, state.ledger.snapshot(), state.ledger.quotaSnapshot(),
-            state.queue.waiting().stream().map(Ticket::id).toList(), state.offers.current(),
+            state.queue.waiting().stream().map(Ticket::id).toList(), handoffs, state.offers.current(),
             state.leases.history(), state.attempts.history(), state.leases.receiptCount());
     }
 
@@ -452,9 +458,16 @@ public final class Authority implements AutoCloseable {
         }
 
         RequestView view(long id) {
+            Ticket ticket = state.queue.require(id);
             Lease lease = state.leases.findByTicket(id);
             Attempt attempt = lease == null ? null : state.attempts.forTerm(lease.term());
-            return new RequestView(state.queue.require(id), state.offers.get(id), lease, attempt);
+            Handoff handoff = null;
+            for (Handoff candidate : state.handoffs(ticket, time)) {
+                if (handoff == null || candidate.expiresAt() < handoff.expiresAt()) {
+                    handoff = candidate;
+                }
+            }
+            return new RequestView(ticket, state.offers.get(id), lease, attempt, handoff);
         }
     }
 }

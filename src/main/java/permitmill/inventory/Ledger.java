@@ -93,6 +93,28 @@ public final class Ledger {
         return true;
     }
 
+    /**
+     * Whether the tenant could reserve {@code units} if the given reservation were
+     * released first. Used to detect that a waiting ticket is blocked solely by one
+     * active term. {@code excluded} must be a current reservation.
+     */
+    public boolean canReserveExcluding(String tenant, Units units, Reservation excluded) {
+        for (var requested : units.amounts().entrySet()) {
+            Resource resource = info(requested.getKey());
+            if (resource == null) {
+                return false;
+            }
+            long held = resource.occupied() - excluded.units().get(requested.getKey());
+            if (requested.getValue() > resource.capacity() - held) {
+                return false;
+            }
+            if (!quotas.permitsExcluding(tenant, requested.getKey(), requested.getValue(), excluded)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public void reserve(Reservation reservation) {
         if (reservations.containsKey(reservation.ticketId()) || !canReserve(reservation.tenant(), reservation.units())) {
             throw new IllegalStateException("reservation conflicts with capacity or identity");

@@ -40,6 +40,9 @@ public final class AuthorityTest {
         run("active work interrupted by reopen", AuthorityTest::interrupted);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
         run("bad complete frame rejected without modifying bytes", AuthorityTest::corruptJournal);
+        run("handoff caps renewal to the observed expiry", AuthorityTest::handoffRenewal);
+        run("handoff permits an already issued renewal to replay", AuthorityTest::handoffReceipt);
+        run("handoff boundary survives reopen and clears when the waiter is offered", AuthorityTest::handoffLifecycle);
         System.out.printf("Passed %d authority tests%n", count);
     }
 
@@ -173,7 +176,7 @@ public final class AuthorityTest {
             authority.capacity("io", 1);
             request(authority, "a", "old", "io=1", 0, 10);
             var term = authority.claim("a", 1).lease().term();
-            request(authority, "b", "next", "io=1", 1, 10);
+            request(authority, "b", "next", "io=1", -1, 10);
             clock.advanceTo(109);
             var receipt = authority.renew("a", term, "r", 5);
             equal(115L, receipt.expiresAt());
@@ -288,6 +291,81 @@ public final class AuthorityTest {
         rejects(IOException.class, () -> open(file, new FixtureClock(0)));
         if (!Arrays.equals(bytes, Files.readAllBytes(file))) {
             throw new AssertionError("corrupt file was modified");
+        }
+    }
+
+    private static void handoffRenewal(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            request(authority, "a", "held", "cpu=1", 0, 100);
+            var term = authority.claim("a", 1).lease().term();
+            var waiter = request(authority, "b", "high", "cpu=1", 5, 100);
+            equal(5, waiter.ticket().priority());
+            equal(Ticket.Stage.WAITING, waiter.ticket().stage());
+            equal(200L, waiter.handoff().expiresAt());
+            equal(term, waiter.handoff().term());
+            equal(200L, authority.audit().handoffs().getFirst().expiresAt());
+            // Any renewal that would move past the recorded expiry is refused.
+            rejects(ApiFailure.class, () -> authority.renew("a", term, "late", 20));
+            equal(200L, authority.lease("a", term).expiresAt());
+            // A waiter that does not strictly outrank the holder creates no guard.
+            var peer = request(authority, "c", "peer", "cpu=1", 0, 100);
+            equal(Ticket.Stage.WAITING, peer.ticket().stage());
+            equal(null, peer.handoff());
+            // Releasing the protected lease hands off cleanly and clears the guard.
+            authority.release("a", term, "done");
+            equal(Ticket.Stage.OFFERED, authority.request("b", waiter.ticket().id()).ticket().stage());
+            equal(0, authority.audit().handoffs().size());
+        }
+    }
+
+    private static void handoffReceipt(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        permitmill.lease.Receipt saved;
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            request(authority, "a", "held", "cpu=1", 0, 100);
+            var term = authority.claim("a", 1).lease().term();
+            // A valid renewal issues before the higher-priority waiter exists.
+            saved = authority.renew("a", term, "early", 20);
+            equal(220L, saved.expiresAt());
+            request(authority, "b", "high", "cpu=1", 5, 100);
+            equal(220L, authority.request("b", 2).handoff().expiresAt());
+            // The retry of the already-issued renewal still returns its original receipt...
+            equal(saved, authority.renew("a", term, "early", 20));
+            // ...but fresh renewals past the new boundary are denied.
+            rejects(ApiFailure.class, () -> authority.renew("a", term, "next", 10));
+        }
+        try (var authority = open(file, clock)) {
+            equal(saved, authority.renew("a", 1, "early", 20));
+            rejects(ApiFailure.class, () -> authority.renew("a", 1, "next", 10));
+        }
+    }
+
+    private static void handoffLifecycle(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            request(authority, "a", "held", "cpu=1", 0, 100);
+            var term = authority.claim("a", 1).lease().term();
+            request(authority, "b", "high", "cpu=1", 5, 100);
+            equal(200L, authority.audit().handoffs().getFirst().expiresAt());
+        }
+        // Reopen reproduces the same derived boundary without a new journal write.
+        try (var authority = open(file, clock)) {
+            equal(200L, authority.audit().handoffs().getFirst().expiresAt());
+            equal(200L, authority.request("b", 2).handoff().expiresAt());
+            equal(0L, authority.audit().journal().flushes());
+            rejects(ApiFailure.class, () -> authority.renew("a", 1, "block", 5));
+        }
+        // Raising the waiter into an offer removes the protection and clears the guard.
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 2);
+            equal(Ticket.Stage.OFFERED, authority.request("b", 2).ticket().stage());
+            equal(0, authority.audit().handoffs().size());
+            authority.renew("a", 1, "free", 30);
+            equal(230L, authority.lease("a", 1).expiresAt());
         }
     }
 

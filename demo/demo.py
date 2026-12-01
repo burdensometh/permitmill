@@ -19,7 +19,7 @@ def run(jar, output):
             service.capacity("io", 1)
             first = service.submit("alpha", "joint", "io=1,cpu=2", 40)
             held = service.claim("alpha", first["id"])
-            waiting = service.submit("beta", "handoff", "cpu=1,io=1", 50, 9)
+            waiting = service.submit("beta", "handoff", "cpu=1,io=1", 50, -1)
             assert first["stage"] == "OFFERED" and waiting["stage"] == "WAITING"
             debt = service.capacity("cpu", 1)["inventory"]["cpu"]
             assert debt == {"capacity": 1, "occupied": 2, "available": 0, "debt": 1}

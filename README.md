@@ -47,6 +47,8 @@ A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers highe
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
 
+A handoff protects a waiting ticket from a higher-priority request that would otherwise starve. When a waiting ticket is unsatisfiable only because one active term holds the capacity (or quota) it needs, and the ticket outranks that term's owner, the ticket is guarded against the term and the boundary is the term's current deadline. While guarded, a new renewal that would move the term past that boundary is refused with a conflict; the term already in hand stays active and an already-issued renewal keeps returning its receipt. The guard is derived from current state, so it clears as soon as the ticket is offered or releasing the term would no longer help; a reopen reproduces the same boundary because a guarded term cannot extend. `handoff` appears on the request view and in the audit.
+
 The only worker action is a fixed Java subprocess that returns the SHA-256 digest of the attempt identifier and input. An accepted result settles the lease and frees the capacity in the same durable transaction. An expired, released or administratively revoked term fences its pending work. Reopening marks previously started but unsettled work interrupted if its lease is still active. That lease may be released explicitly or expire. The authority keeps bounded in-memory ticket and action history over one v1 journal.
 
 ## v1 log and fixtures

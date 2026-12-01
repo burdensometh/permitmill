@@ -10,7 +10,9 @@ import permitmill.queue.WaitingRoom;
 import permitmill.worker.ActionTable;
 import permitmill.worker.Attempt;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 
 /** Applies the transaction protocol equally to drafts and original v1 replay. */
 final class AuthorityState {
@@ -116,6 +118,49 @@ final class AuthorityState {
             case RUNNING -> throw new IllegalStateException("work outcome must be terminal");
         }
         attempts.finish(event.attempt(), event.outcome(), event.proof(), time);
+    }
+
+    /**
+     * The active handoffs, derived from current state. A waiting ticket is protected
+     * against each active lease that outranks it is a blocker for: releasing exactly
+     * that one lease would let the ticket reserve, while the ticket cannot reserve now.
+     * The boundary is that lease's current expiry, so it is reproduced identically on
+     * replay and moves only when conditions change enough to require a fresh evaluation
+     * (the ticket becomes an offer, or its release no longer helps).
+     */
+    List<Handoff> handoffs(long time) {
+        var result = new ArrayList<Handoff>();
+        for (Ticket waiter : queue.waiting()) {
+            result.addAll(handoffs(waiter, time));
+        }
+        return List.copyOf(result);
+    }
+
+    /** The handoffs protecting one waiting ticket, or an empty list if it has none. */
+    List<Handoff> handoffs(Ticket waiter, long time) {
+        if (waiter.stage() != Ticket.Stage.WAITING || WaitingRoom.eligible(ledger, waiter)) {
+            return List.of();
+        }
+        var result = new ArrayList<Handoff>();
+        for (Lease lease : leases.history()) {
+            if (lease.usableAt(time) && waiter.priority() > queue.require(lease.ticketId()).priority()
+                    && ledger.canReserveExcluding(waiter.tenant(), waiter.requested(),
+                        queue.require(lease.ticketId()).reservation())) {
+                result.add(new Handoff(waiter.id(), lease.term(), lease.expiresAt()));
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    /** The handoff boundary protecting a term, or {@code -1} when the term is free to renew. */
+    long handoffDeadline(long term, long time) {
+        long deadline = -1;
+        for (Handoff handoff : handoffs(time)) {
+            if (handoff.term() == term) {
+                deadline = deadline < 0 ? handoff.expiresAt() : Math.min(deadline, handoff.expiresAt());
+            }
+        }
+        return deadline;
     }
 
     void verify(long time) {

@@ -68,12 +68,33 @@ def scenarios(jar, directory):
     print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation and audited occupancy")
 
 
+def handoff_scenario(jar, directory):
+    with Fixture(jar, directory) as fixture:
+        with fixture.open("http-handoff", clock=1000) as service:
+            service.capacity("cpu", 1)
+            holder = service.submit("alpha", "held", "cpu=1")
+            lease = service.claim("alpha", holder["id"])
+            waiter = service.submit("beta", "priority", "cpu=1", priority=5)
+            assert waiter["stage"] == "WAITING"
+            assert waiter["handoff"] == {"request": waiter["id"], "term": lease["term"],
+                                         "deadline": lease["expiresAt"]}
+            assert service.audit()["handoffs"] == [waiter["handoff"]]
+            service.request("alpha", f"/v1/leases/{lease['term']}/renew",
+                            {"key": "late", "extension": 100}, expected=409)
+            assert service.request("alpha", f"/v1/leases/{lease['term']}")["expiresAt"] == lease["expiresAt"]
+            service.release("alpha", lease["term"], "handoff")
+            assert service.view("beta", waiter["id"])["offer"] is not None
+            assert service.audit()["handoffs"] == []
+    print("PASS handoff deadline in request view and audit, renewal beyond it rejected, release clears it")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--jar", required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="permitmill-http-") as directory:
         scenarios(args.jar, directory)
+        handoff_scenario(args.jar, directory)
 
 
 if __name__ == "__main__":

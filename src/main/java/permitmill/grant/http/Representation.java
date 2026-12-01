@@ -1,6 +1,7 @@
 package permitmill.grant.http;
 
 import permitmill.grant.Authority;
+import permitmill.grant.Handoff;
 import permitmill.grant.Offer;
 import permitmill.inventory.Ledger;
 import permitmill.journal.Journal;
@@ -23,7 +24,14 @@ public final class Representation {
         return object("id", ticket.id(), "tenant", ticket.tenant(), "key", ticket.key(), "units", ticket.requested().amounts(),
             "priority", ticket.priority(), "durationMillis", ticket.duration(), "enqueuedAt", ticket.enqueuedAt(),
             "stage", ticket.stage().name(), "offer", offer(view.offer()), "lease", lease(view.lease()),
-            "attempt", attempt(view.attempt()));
+            "attempt", attempt(view.attempt()), "handoff", handoff(view.handoff()));
+    }
+
+    public static Map<String, Object> handoff(Handoff handoff) {
+        if (handoff == null) {
+            return null;
+        }
+        return object("request", handoff.ticket(), "term", handoff.term(), "deadline", handoff.expiresAt());
     }
 
     public static Map<String, Object> lease(Lease lease) {
@@ -70,7 +78,9 @@ public final class Representation {
 
     public static Map<String, Object> audit(Authority.Audit audit) {
         return object("now", audit.now(), "journal", journal(audit.journal()), "inventory", inventory(audit.inventory()),
-            "quotas", quotas(audit.quotas()), "waiting", audit.waiting(), "offers", audit.offers().stream().map(Representation::offer).toList(),
+            "quotas", quotas(audit.quotas()), "waiting", audit.waiting(),
+            "handoffs", audit.handoffs().stream().map(Representation::handoff).toList(),
+            "offers", audit.offers().stream().map(Representation::offer).toList(),
             "leases", audit.leases().stream().map(Representation::lease).toList(),
             "attempts", audit.attempts().stream().map(Representation::attempt).toList(), "receipts", audit.receipts());
     }

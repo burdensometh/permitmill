@@ -56,6 +56,19 @@ final class QuotaBook {
         return cap == null || quantity <= cap - allocated.getOrDefault(key, 0L);
     }
 
+    boolean permitsExcluding(String tenant, String resource, long quantity, Ledger.Reservation excluded) {
+        var key = new Key(tenant, resource);
+        Long cap = limits.get(key);
+        if (cap == null) {
+            return true;
+        }
+        long held = allocated.getOrDefault(key, 0L);
+        if (excluded.tenant().equals(tenant)) {
+            held -= excluded.units().get(resource);
+        }
+        return quantity <= cap - held;
+    }
+
     void add(Ledger.Reservation reservation) {
         account(allocated, reservation, 1);
     }

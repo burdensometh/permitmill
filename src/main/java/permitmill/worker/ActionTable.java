@@ -30,6 +30,34 @@ public final class ActionTable {
         return new ActionTable(this);
     }
 
+    /** Rebuild attempt history, the term index and running count from a checkpoint snapshot. */
+    public static ActionTable restore(Iterable<Attempt> orderedAttempts, long highestId) {
+        var restored = new ActionTable();
+        long expected = 0;
+        int running = 0;
+        for (Attempt attempt : orderedAttempts) {
+            expected++;
+            if (attempt.id() != expected || restored.byId.putIfAbsent(attempt.id(), attempt) != null
+                    || restored.byTerm.putIfAbsent(attempt.term(), attempt.id()) != null) {
+                throw new IllegalStateException("checkpoint attempt history is not contiguous");
+            }
+            if (attempt.running()) {
+                running++;
+            }
+        }
+        if (highestId != expected) {
+            throw new IllegalStateException("checkpoint attempt counter does not match history");
+        }
+        restored.highestId = highestId;
+        restored.running = running;
+        restored.verify();
+        return restored;
+    }
+
+    public long highestId() {
+        return highestId;
+    }
+
     public long nextId() {
         return Math.addExact(highestId, 1);
     }

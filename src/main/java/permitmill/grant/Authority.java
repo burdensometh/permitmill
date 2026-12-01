@@ -15,6 +15,7 @@ import permitmill.queue.WaitingRoom;
 import permitmill.worker.Attempt;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -48,6 +49,10 @@ public final class Authority implements AutoCloseable {
         }
     }
 
+    /** Outcome of durably publishing a checkpoint bound to a committed journal prefix. */
+    public record CheckpointResult(long sequence, long offset, long skippedTransactions, Path checkpoint) {
+    }
+
     @FunctionalInterface
     public interface Start {
         void launch(Attempt attempt) throws IOException;
@@ -56,25 +61,42 @@ public final class Authority implements AutoCloseable {
     private final Journal journal;
     private final Clock clock;
     private final long offerWindow;
+    private final Path journalFile;
+    private final CheckpointStore checkpoints;
+    private final long checkpointEvery;
     private AuthorityState state;
     private long observedTime;
     private boolean unavailable;
 
-    private Authority(Journal journal, AuthorityState state, Clock clock, long offerWindow) {
+    private Authority(Journal journal, AuthorityState state, Clock clock, long offerWindow,
+                      Path journalFile, CheckpointStore checkpoints, long checkpointEvery) {
         this.journal = journal;
         this.state = state;
         this.clock = Objects.requireNonNull(clock);
         this.offerWindow = offerWindow;
+        this.journalFile = Objects.requireNonNull(journalFile);
+        this.checkpoints = Objects.requireNonNull(checkpoints);
+        this.checkpointEvery = checkpointEvery;
         observedTime = journal.metadata().effectiveTime();
     }
 
     public static Authority open(Path file, Clock clock, long offerWindow, FaultControl fault) throws IOException {
+        return open(file, clock, offerWindow, fault, new CheckpointStore(CheckpointStore.defaultPath(file)), 0);
+    }
+
+    public static Authority open(Path file, Clock clock, long offerWindow, FaultControl fault,
+                                 CheckpointStore checkpoints, long checkpointEvery) throws IOException {
         if (offerWindow < 1 || offerWindow > MAX_OFFER_MILLIS) {
             throw new IllegalArgumentException("offer window out of range");
         }
-        var state = new AuthorityState();
-        Journal journal = Journal.open(file, fault, state::replay);
-        var result = new Authority(journal, state, clock, offerWindow);
+        if (checkpointEvery < 0) {
+            throw new IllegalArgumentException("checkpoint interval must be nonnegative");
+        }
+        Objects.requireNonNull(checkpoints);
+        var opened = openJournal(file, fault, checkpoints);
+        AuthorityState state = opened.state();
+        Journal journal = opened.journal();
+        var result = new Authority(journal, state, clock, offerWindow, file, checkpoints, checkpointEvery);
         try {
             result.transact(Operation.REOPEN, tx -> {
                 tx.state.attempts.running()
@@ -89,6 +111,49 @@ public final class Authority implements AutoCloseable {
                 failure.addSuppressed(closing);
             }
             throw failure;
+        }
+    }
+
+    private record OpenedJournal(Journal journal, AuthorityState state) {
+    }
+
+    /** Open the journal from a bound checkpoint when usable, otherwise replay the whole log. */
+    private static OpenedJournal openJournal(Path file, FaultControl fault, CheckpointStore checkpoints)
+            throws IOException {
+        AuthorityState state = new AuthorityState();
+        Journal.Anchor anchor = null;
+        try {
+            CheckpointPayload checkpoint = checkpoints.load();
+            if (checkpoint != null) {
+                Journal.Anchor candidate = checkpoint.anchor();
+                byte[] digest = Journal.prefixDigest(file, candidate.offset());
+                if (java.util.Arrays.equals(digest, candidate.prefixDigest())
+                        && candidate.effectiveTime() == checkpoint.effectiveTime()) {
+                    state = AuthorityState.restore(checkpoint.ledger(), checkpoint.queue(), checkpoint.offers(),
+                        checkpoint.leases(), checkpoint.attempts(), checkpoint.effectiveTime());
+                    anchor = candidate;
+                }
+            }
+        } catch (IOException | RuntimeException rejected) {
+            // A torn, foreign or internally inconsistent checkpoint is ignored: recover from this journal alone.
+            state = new AuthorityState();
+            anchor = null;
+        }
+        if (anchor == null) {
+            var fullState = new AuthorityState();
+            return new OpenedJournal(Journal.open(file, fault, fullState::replay, null), fullState);
+        }
+        try {
+            return new OpenedJournal(Journal.open(file, fault, state::replay, anchor), state);
+        } catch (IOException | RuntimeException anchorFailure) {
+            // The bound prefix exists but is not a usable frame boundary on this log: replay it completely.
+            var fullState = new AuthorityState();
+            try {
+                return new OpenedJournal(Journal.open(file, fault, fullState::replay, null), fullState);
+            } catch (IOException | RuntimeException fullFailure) {
+                fullFailure.addSuppressed(anchorFailure);
+                throw fullFailure;
+            }
         }
     }
 
@@ -337,6 +402,45 @@ public final class Authority implements AutoCloseable {
         return snapshot(recovered, metadata.effectiveTime(), metadata);
     }
 
+    /** Replay the whole journal offline and publish a checkpoint at its last committed sequence. */
+    public static CheckpointResult checkpoint(Path journal, CheckpointStore store) throws IOException {
+        Objects.requireNonNull(store);
+        if (Files.notExists(journal)) {
+            throw new IOException("journal does not exist: " + journal);
+        }
+        var recovered = new AuthorityState();
+        var metadata = Journal.inspect(journal, recovered::replay);
+        if (metadata.seq() < 1) {
+            throw new IOException("journal has no committed transaction to checkpoint");
+        }
+        long time = metadata.effectiveTime();
+        recovered.verify(time);
+        byte[] digest = Journal.prefixDigest(journal, metadata.validBytes());
+        var anchor = new Journal.Anchor(metadata.seq(), time, metadata.validBytes(), digest);
+        store.write(new CheckpointPayload(anchor, time, recovered.ledger, recovered.queue, recovered.offers,
+            recovered.leases, recovered.attempts));
+        return new CheckpointResult(metadata.seq(), metadata.validBytes(), metadata.seq(), store.path());
+    }
+
+    /** Durably snapshot the current committed state, binding it to the journal prefix just replayed. */
+    public synchronized CheckpointResult checkpointNow() throws IOException {
+        if (unavailable) {
+            throw new IOException("authority is unavailable; reopen is required");
+        }
+        var metadata = journal.metadata();
+        if (metadata.seq() < 1) {
+            throw new IOException("journal has no committed transaction to checkpoint");
+        }
+        long time = metadata.effectiveTime();
+        state.verify(time);
+        byte[] digest = Journal.prefixDigest(journalFile, metadata.validBytes());
+        var anchor = new Journal.Anchor(metadata.seq(), time, metadata.validBytes(), digest);
+        checkpoints.write(new CheckpointPayload(anchor, time, state.ledger, state.queue, state.offers,
+            state.leases, state.attempts));
+        return new CheckpointResult(metadata.seq(), metadata.validBytes(), metadata.skippedTransactions(),
+            checkpoints.path());
+    }
+
     private static Audit snapshot(AuthorityState state, long time, Journal.Metadata metadata) {
         state.verify(time);
         return new Audit(time, metadata, state.ledger.snapshot(), state.ledger.quotaSnapshot(),
@@ -373,6 +477,14 @@ public final class Authority implements AutoCloseable {
                 throw failure;
             }
             state = tx.state;
+            if (checkpointEvery > 0 && journal.metadata().seq() % checkpointEvery == 0) {
+                try {
+                    checkpointNow();
+                } catch (IOException failure) {
+                    unavailable = true;
+                    throw failure;
+                }
+            }
         }
     }
 

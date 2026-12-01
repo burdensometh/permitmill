@@ -30,6 +30,46 @@ public final class LeaseTable {
         return new LeaseTable(this);
     }
 
+    /** Rebuild terms, receipts, revocations and the term counter from a checkpoint snapshot. */
+    public static LeaseTable restore(Iterable<Lease> orderedLeases, Iterable<Receipt> receipts,
+                                     Iterable<Revocation> revocations, long highestTerm) {
+        var restored = new LeaseTable();
+        long expected = 0;
+        for (Lease lease : orderedLeases) {
+            expected++;
+            if (lease.term() != expected || restored.terms.putIfAbsent(lease.term(), lease) != null) {
+                throw new IllegalStateException("checkpoint lease history is not contiguous");
+            }
+        }
+        if (highestTerm != expected) {
+            throw new IllegalStateException("checkpoint term counter does not match history");
+        }
+        restored.highestTerm = highestTerm;
+        for (Receipt receipt : receipts) {
+            if (restored.receipts.putIfAbsent(receipt.identity(), receipt) != null) {
+                throw new IllegalStateException("duplicate checkpoint receipt");
+            }
+        }
+        for (Revocation revocation : revocations) {
+            if (restored.revocations.putIfAbsent(revocation.term(), revocation) != null) {
+                throw new IllegalStateException("duplicate checkpoint revocation");
+            }
+        }
+        return restored;
+    }
+
+    public List<Receipt> receiptList() {
+        return List.copyOf(receipts.values());
+    }
+
+    public List<Revocation> revocationList() {
+        return List.copyOf(revocations.values());
+    }
+
+    public long highestTerm() {
+        return highestTerm;
+    }
+
     public long nextTerm() {
         return Math.addExact(highestTerm, 1);
     }

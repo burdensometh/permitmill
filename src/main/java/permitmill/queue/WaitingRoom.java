@@ -32,6 +32,33 @@ public final class WaitingRoom {
         return new WaitingRoom(this);
     }
 
+    /** Rebuild the ticket index from a checkpoint snapshot, preserving insertion order. */
+    public static WaitingRoom restore(Iterable<Ticket> orderedTickets, long highId) {
+        var restored = new WaitingRoom();
+        long expected = 0;
+        for (Ticket ticket : orderedTickets) {
+            expected++;
+            if (ticket.id() != expected || restored.keys.containsKey(ticket.requestKey())) {
+                throw new IllegalStateException("checkpoint ticket history is not contiguous");
+            }
+            restored.keys.put(ticket.requestKey(), ticket.id());
+            restored.tickets.put(ticket.id(), ticket);
+        }
+        if (highId != expected) {
+            throw new IllegalStateException("checkpoint ticket counter does not match history");
+        }
+        restored.highId = highId;
+        return restored;
+    }
+
+    public List<Ticket> orderedAll() {
+        return List.copyOf(tickets.values());
+    }
+
+    public long highestId() {
+        return highId;
+    }
+
     public long nextId() {
         return Math.addExact(highId, 1);
     }

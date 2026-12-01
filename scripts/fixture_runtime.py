@@ -45,6 +45,7 @@ class Fixture:
         self.output = pathlib.Path(output).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         self.journal = self.output / "journal.pmj"
+        self.checkpoint = self.output / "journal.pmjc"
         self.scratch = None
 
     def __enter__(self):
@@ -64,9 +65,11 @@ class Fixture:
         self.scratch.cleanup()
 
     @contextlib.contextmanager
-    def open(self, label, *, clock=100, delay=0, fault=None, offer_ms=500):
+    def open(self, label, *, clock=100, delay=0, fault=None, offer_ms=500, checkpoint_every=0):
         command = ["java", "-jar", str(self.jar), "serve", "--journal", str(self.journal),
                    "--identities", str(self.auth), "--port", "0", "--offer-ms", str(offer_ms)]
+        if checkpoint_every:
+            command.extend(("--checkpoint-every", str(checkpoint_every)))
         if clock is not None:
             command.extend(("--fixture-clock", str(clock)))
         if delay:
@@ -113,6 +116,17 @@ class Fixture:
         (self.output / f"{label}.exit").write_text(str(proc.returncode) + "\n", encoding="ascii")
         if proc.returncode != expected:
             raise AssertionError(f"verify returned {proc.returncode}: {proc.stderr.decode()}")
+        return json.loads(proc.stdout) if proc.stdout else None
+
+    def run_checkpoint(self, label, expected=0):
+        command = ["java", "-jar", str(self.jar), "checkpoint", "--journal", str(self.journal)]
+        write_json(self.output / f"{label}.command.json", command)
+        proc = subprocess.run(command, capture_output=True, check=False, timeout=15)
+        (self.output / f"{label}.stdout").write_bytes(proc.stdout)
+        (self.output / f"{label}.stderr").write_bytes(proc.stderr)
+        (self.output / f"{label}.exit").write_text(str(proc.returncode) + "\n", encoding="ascii")
+        if proc.returncode != expected:
+            raise AssertionError(f"checkpoint returned {proc.returncode}: {proc.stderr.decode()}")
         return json.loads(proc.stdout) if proc.stdout else None
 
 

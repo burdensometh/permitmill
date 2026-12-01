@@ -1,6 +1,7 @@
 package permitmill.grant.cli;
 
 import permitmill.grant.Authority;
+import permitmill.grant.CheckpointStore;
 import permitmill.grant.http.HttpGateway;
 import permitmill.grant.http.IdentityFile;
 import permitmill.worker.Supervisor;
@@ -35,7 +36,8 @@ final class RunningService implements AutoCloseable {
     static RunningService open(Options options) throws IOException {
         var identities = IdentityFile.load(options.identities());
         Clock clock = options.fixtureClock() != null ? options.fixtureClock() : Clock.systemUTC();
-        var authority = Authority.open(options.journal(), clock, options.offerMillis(), options.fault());
+        var authority = Authority.open(options.journal(), clock, options.offerMillis(), options.fault(),
+            new CheckpointStore(options.checkpoint()), options.checkpointEvery());
         var worker = new Supervisor(authority, options.workerDelay());
         try {
             var gateway = new HttpGateway(options.address(), authority, worker, identities, options.fixtureClock());

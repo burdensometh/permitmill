@@ -9,10 +9,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-final class OfferTable {
+public final class OfferTable {
     private final Map<Long, Offer> byTicket;
 
-    OfferTable() {
+    public OfferTable() {
         byTicket = new LinkedHashMap<>();
     }
 
@@ -20,8 +20,19 @@ final class OfferTable {
         byTicket = new LinkedHashMap<>(previous.byTicket);
     }
 
-    OfferTable copy() {
+    public OfferTable copy() {
         return new OfferTable(this);
+    }
+
+    /** Rebuild live offers from a checkpoint snapshot, preserving insertion order. */
+    public static OfferTable restore(Iterable<Offer> offers) {
+        var restored = new OfferTable();
+        for (Offer offer : offers) {
+            if (restored.byTicket.putIfAbsent(offer.ticketId(), offer) != null) {
+                throw new IllegalStateException("duplicate checkpoint offer");
+            }
+        }
+        return restored;
     }
 
     Offer get(long ticket) {

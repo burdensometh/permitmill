@@ -1,6 +1,7 @@
 package permitmill.grant.cli;
 
 import permitmill.grant.Authority;
+import permitmill.grant.CheckpointStore;
 import permitmill.journal.Batch;
 import permitmill.journal.FaultControl;
 import permitmill.lease.FixtureClock;
@@ -13,10 +14,10 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
-record Options(Path journal, Path identities, InetSocketAddress address, long offerMillis,
-               long workerDelay, FixtureClock fixtureClock, FaultControl fault) {
-    private static final Set<String> FLAGS = Set.of("journal", "identities", "port", "address", "offer-ms",
-        "fixture-clock", "fixture-fault", "fixture-worker-delay");
+record Options(Path journal, Path checkpoint, Path identities, InetSocketAddress address, long offerMillis,
+               long workerDelay, long checkpointEvery, FixtureClock fixtureClock, FaultControl fault) {
+    private static final Set<String> FLAGS = Set.of("journal", "checkpoint", "identities", "port", "address", "offer-ms",
+        "fixture-clock", "fixture-fault", "fixture-worker-delay", "checkpoint-every");
 
     static Options parse(String[] args) throws UnknownHostException {
         var options = values(args, FLAGS);
@@ -27,6 +28,7 @@ record Options(Path journal, Path identities, InetSocketAddress address, long of
         int port = (int) number(options.getOrDefault("port", "8080"), "port", 0, 65535);
         long offer = number(options.getOrDefault("offer-ms", "10000"), "offer-ms", 1, Authority.MAX_OFFER_MILLIS);
         long workerDelay = number(options.getOrDefault("fixture-worker-delay", "0"), "fixture-worker-delay", 0, 5_000);
+        long checkpointEvery = number(options.getOrDefault("checkpoint-every", "0"), "checkpoint-every", 0, 1_000_000);
         FixtureClock clock = null;
         if (options.containsKey("fixture-clock")) {
             clock = new FixtureClock(number(options.get("fixture-clock"), "fixture-clock", 0, FixtureClock.MAX_EPOCH_MILLIS));
@@ -42,8 +44,11 @@ record Options(Path journal, Path identities, InetSocketAddress address, long of
             }
             fault = FaultControl.fixture(Batch.Operation.valueOf(terms[0]), FaultControl.Boundary.valueOf(terms[1]));
         }
-        return new Options(Path.of(required(options, "journal")), Path.of(required(options, "identities")),
-            new InetSocketAddress(InetAddress.getByName(host), port), offer, workerDelay, clock, fault);
+        Path journal = Path.of(required(options, "journal"));
+        Path checkpoint = options.containsKey("checkpoint") ? Path.of(options.get("checkpoint"))
+            : CheckpointStore.defaultPath(journal);
+        return new Options(journal, checkpoint, Path.of(required(options, "identities")),
+            new InetSocketAddress(InetAddress.getByName(host), port), offer, workerDelay, checkpointEvery, clock, fault);
     }
 
     static Map<String, String> values(String[] args, Set<String> allowed) {

@@ -2,14 +2,18 @@ package permitmill;
 
 import permitmill.grant.ApiFailure;
 import permitmill.grant.Authority;
+import permitmill.grant.CheckpointPayload;
+import permitmill.grant.CheckpointStore;
 import permitmill.inventory.Units;
 import permitmill.journal.FaultControl;
+import permitmill.journal.Journal;
 import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
 import permitmill.queue.Ticket;
 import permitmill.worker.Attempt;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -40,6 +44,12 @@ public final class AuthorityTest {
         run("active work interrupted by reopen", AuthorityTest::interrupted);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
         run("bad complete frame rejected without modifying bytes", AuthorityTest::corruptJournal);
+        run("checkpoint resume matches a complete replay", AuthorityTest::checkpointResume);
+        run("torn and foreign checkpoints fall back to full recovery", AuthorityTest::checkpointRejected);
+        run("automatic checkpoints bound the skipped prefix", AuthorityTest::automaticCheckpoint);
+        run("checkpoint preserves interrupted work and receipt history", AuthorityTest::checkpointInterrupted);
+        run("mispositioned anchor replays the whole journal", AuthorityTest::checkpointMispositioned);
+        run("checkpoint recovery truncates a torn later frame", AuthorityTest::checkpointTornTail);
         System.out.printf("Passed %d authority tests%n", count);
     }
 
@@ -291,8 +301,305 @@ public final class AuthorityTest {
         }
     }
 
+    private static void checkpointResume(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        var store = new CheckpointStore(file.resolveSibling("snapshot.pmjc"));
+        try (var authority = open(file, clock, store, 0)) {
+            authority.capacity("cpu", 3);
+            authority.capacity("io", 2);
+            authority.quota("a", "cpu", 2);
+            request(authority, "a", "one", "cpu=1,io=1", 0, 1000);
+            var lease = authority.claim("a", 1).lease();
+            authority.renew("a", lease.term(), "r", 100);
+            request(authority, "b", "two", "cpu=1,io=1", 0, 1000);
+            request(authority, "a", "three", "cpu=2", 0, 1000);
+            authority.startWork("a", 1, "running", ignored -> { });
+        }
+        // Baseline: the state a normal full replay reaches once REOPEN has interrupted dangling work.
+        Authority.Audit baseline;
+        try (var reference = open(file, clock, store, 0)) {
+            baseline = reference.audit();
+        }
+        var result = Authority.checkpoint(file, store);
+        equal(result.sequence(), baseline.journal().seq());
+        equal(result.offset(), baseline.journal().validBytes());
+        equal(result.skippedTransactions(), baseline.journal().seq());
+        try (var resumed = open(file, clock, store, 0)) {
+            var audit = resumed.audit();
+            assertStateEquals(baseline, audit);
+            equal(result.sequence(), audit.journal().skippedTransactions());
+            equal(result.sequence(), audit.journal().checkpointSeq());
+            equal(result.offset(), audit.journal().checkpointOffset());
+            equal(0L, audit.journal().flushes());
+            // The original renew receipt survives the shortcut and stays idempotent (no new frame).
+            long before = audit.journal().seq();
+            var renewed = resumed.renew("a", 1, "r", 100);
+            equal(renewed, resumed.renew("a", 1, "r", 100));
+            equal(before, resumed.audit().journal().seq());
+            equal(baseline.receipts(), resumed.audit().receipts());
+            // New transactions continue the journal sequence directly after the anchor.
+            var release = resumed.release("a", 1, "done");
+            equal(release, resumed.release("a", 1, "done"));
+            equal(before + 1, resumed.audit().journal().seq());
+            // Releasing term 1 hands its units to the waiting ticket 2.
+            equal(Ticket.Stage.OFFERED, resumed.request("b", 2).ticket().stage());
+            equal(1L, resumed.audit().inventory().get("io").occupied());
+            // The next term and ticket ids continue from the checkpointed counters.
+            var next = resumed.claim("b", 2).lease();
+            equal(2L, next.term());
+        }
+        // The original log stays intact: an offline inspection still reads every frame.
+        equal(baseline.journal().seq() + 2, Authority.inspect(file).journal().seq());
+        equal(Authority.inspect(file).leases(), Authority.inspect(file).leases());
+    }
+
+    private static void checkpointRejected(Path file) throws Exception {
+        var clock = new FixtureClock(50);
+        var store = new CheckpointStore(file.resolveSibling("snapshot.pmjc"));
+        try (var authority = open(file, clock, store, 0)) {
+            authority.capacity("cpu", 1);
+            request(authority, "a", "mine", "cpu=1", 0, 100);
+            authority.claim("a", 1);
+        }
+        Authority.Audit baseline;
+        try (var reference = open(file, clock, store, 0)) {
+            baseline = reference.audit();
+        }
+        Authority.checkpoint(file, store);
+
+        // A checkpoint captured against a different journal must not bind to this one.
+        var other = Files.createTempDirectory("permitmill-foreign-");
+        try {
+            var foreignStore = new CheckpointStore(other.resolve("foreign.pmjc"));
+            try (var foreign = open(other.resolve("journal"), clock, foreignStore, 0)) {
+                foreign.capacity("io", 4);
+                request(foreign, "z", "alien", "io=2", 0, 100);
+            }
+            Authority.checkpoint(other.resolve("journal"), foreignStore);
+            Files.copy(foreignStore.path(), store.path(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            try (var resumed = open(file, clock, store, 0)) {
+                var audit = resumed.audit();
+                assertStateEquals(baseline, audit);
+                equal(0L, audit.journal().skippedTransactions());
+                equal(1L, resumed.lease("a", 1).term());
+            }
+
+            // A half-written checkpoint file is ignored and the journal is fully replayed.
+            Authority.checkpoint(file, store);
+            byte[] written = Files.readAllBytes(store.path());
+            Files.write(store.path(), Arrays.copyOf(written, written.length / 2));
+            try (var resumed = open(file, clock, store, 0)) {
+                assertStateEquals(baseline, resumed.audit());
+                equal(0L, resumed.audit().journal().skippedTransactions());
+            }
+
+            // A fully present but checksum-corrupt checkpoint is likewise rejected.
+            Files.write(store.path(), written);
+            byte[] corrupt = written.clone();
+            corrupt[corrupt.length - 1] ^= 1;
+            Files.write(store.path(), corrupt);
+            try (var resumed = open(file, clock, store, 0)) {
+                assertStateEquals(baseline, resumed.audit());
+                equal(0L, resumed.audit().journal().skippedTransactions());
+            }
+        } finally {
+            try (var entries = Files.walk(other)) {
+                for (var entry : entries.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.delete(entry);
+                }
+            }
+        }
+    }
+
+    private static void automaticCheckpoint(Path file) throws Exception {
+        var clock = new FixtureClock(10);
+        var store = new CheckpointStore(file.resolveSibling("snapshot.pmjc"));
+        try (var authority = open(file, clock, store, 3)) {
+            authority.capacity("cpu", 4);
+            request(authority, "a", "t1", "cpu=1", 0, 100);
+            request(authority, "a", "t2", "cpu=1", 0, 100);
+            request(authority, "a", "t3", "cpu=1", 0, 100);
+            request(authority, "b", "t4", "cpu=1", 0, 100);
+        }
+        // The interval fires on the REOPEN batch at sequence 3 and publishes a bound checkpoint.
+        CheckpointPayload persisted = store.load();
+        equal(3L, persisted.anchor().sequence());
+        try (var resumed = open(file, clock, store, 3)) {
+            var audit = resumed.audit();
+            equal(3L, audit.journal().skippedTransactions());
+            equal(3L, audit.journal().checkpointSeq());
+            // Continuing to transact still hits the interval and advances the checkpoint.
+            resumed.capacity("cpu", 5);
+            request(resumed, "a", "t5", "cpu=1", 0, 100);
+            equal(6L, store.load().anchor().sequence());
+        }
+        // A full replay of the same log reaches the identical final state.
+        Authority.Audit fullReplay = Authority.inspect(file);
+        try (var again = open(file, clock, store, 3)) {
+            assertStateEquals(fullReplay, again.audit());
+        }
+    }
+
+    private static void checkpointInterrupted(Path file) throws Exception {
+        var clock = new FixtureClock(10);
+        var store = new CheckpointStore(file.resolveSibling("snapshot.pmjc"));
+        try (var authority = open(file, clock, store, 0)) {
+            authority.capacity("cpu", 1);
+            request(authority, "a", "work", "cpu=1", 0, 500);
+            authority.claim("a", 1);
+            authority.startWork("a", 1, "dangling", ignored -> { });
+        }
+        // Reopen once so the running work is durably interrupted, then checkpoint that state.
+        Authority.Audit baseline;
+        try (var again = open(file, clock, store, 0)) {
+            equal(Attempt.Outcome.INTERRUPTED, again.attempt("a", 1).outcome());
+            baseline = again.audit();
+        }
+        Authority.checkpoint(file, store);
+        try (var resumed = open(file, clock, store, 0)) {
+            assertStateEquals(baseline, resumed.audit());
+            equal(Attempt.Outcome.INTERRUPTED, resumed.attempt("a", 1).outcome());
+            equal(Lease.End.ACTIVE, resumed.lease("a", 1).end());
+            equal(1L, resumed.audit().inventory().get("cpu").occupied());
+            var release = resumed.release("a", 1, "release");
+            equal(release, resumed.release("a", 1, "release"));
+            equal(0L, resumed.audit().inventory().get("cpu").occupied());
+        }
+    }
+
+    private static void checkpointMispositioned(Path file) throws Exception {
+        var clock = new FixtureClock(20);
+        var store = new CheckpointStore(file.resolveSibling("snapshot.pmjc"));
+        try (var authority = open(file, clock, store, 0)) {
+            authority.capacity("cpu", 2);
+            request(authority, "a", "one", "cpu=1", 0, 100);
+            request(authority, "a", "two", "cpu=1", 0, 100);
+        }
+        Authority.Audit baseline;
+        try (var reference = open(file, clock, store, 0)) {
+            baseline = reference.audit();
+        }
+        Authority.checkpoint(file, store);
+        CheckpointPayload valid = store.load();
+
+        // Forge an anchor whose digest still matches a real prefix but whose offset is inside a frame.
+        long inside = valid.anchor().offset() - 4;
+        byte[] digest = Journal.prefixDigest(file, inside);
+        var forged = new CheckpointPayload(new Journal.Anchor(valid.anchor().sequence(),
+            valid.anchor().effectiveTime(), inside, digest), valid.effectiveTime(), valid.ledger(),
+            valid.queue(), valid.offers(), valid.leases(), valid.attempts());
+        store.write(forged);
+        try (var resumed = open(file, clock, store, 0)) {
+            assertStateEquals(baseline, resumed.audit());
+            equal(0L, resumed.audit().journal().skippedTransactions());
+        }
+
+        // An anchor beyond the end of the journal also triggers a complete replay.
+        store.write(valid);
+        long beyond = Files.size(file) + 16;
+        var beyondAnchor = new CheckpointPayload(new Journal.Anchor(valid.anchor().sequence(),
+            valid.anchor().effectiveTime(), beyond, new byte[32]), valid.effectiveTime(), valid.ledger(),
+            valid.queue(), valid.offers(), valid.leases(), valid.attempts());
+        store.write(beyondAnchor);
+        try (var resumed = open(file, clock, store, 0)) {
+            assertStateEquals(baseline, resumed.audit());
+            equal(0L, resumed.audit().journal().skippedTransactions());
+        }
+
+        // A mid-frame offset placed exactly at a truncated EOF must still be rejected.
+        store.write(valid);
+        long mid = valid.anchor().offset() - 4;
+        byte[] truncated = Files.readAllBytes(file);
+        Path shortened = file.resolveSibling("shortened.pmj");
+        Files.write(shortened, Arrays.copyOf(truncated, (int) mid));
+        var shortStore = new CheckpointStore(shortened.resolveSibling("shortened.pmjc"));
+        byte[] midDigest = Journal.prefixDigest(shortened, mid);
+        shortStore.write(new CheckpointPayload(new Journal.Anchor(valid.anchor().sequence(),
+            valid.anchor().effectiveTime(), mid, midDigest), valid.effectiveTime(), valid.ledger(),
+            valid.queue(), valid.offers(), valid.leases(), valid.attempts()));
+        try (var resumed = open(shortened, clock, shortStore, 0)) {
+            equal(0L, resumed.audit().journal().skippedTransactions());
+        }
+
+        // A correct boundary and digest with a lied sequence under-reports skipped work and is rejected.
+        store.write(valid);
+        var liedSequence = new CheckpointPayload(new Journal.Anchor(1, valid.anchor().effectiveTime(),
+            valid.anchor().offset(), valid.anchor().prefixDigest()), valid.effectiveTime(), valid.ledger(),
+            valid.queue(), valid.offers(), valid.leases(), valid.attempts());
+        store.write(liedSequence);
+        try (var resumed = open(file, clock, store, 0)) {
+            assertStateEquals(baseline, resumed.audit());
+            equal(0L, resumed.audit().journal().skippedTransactions());
+        }
+
+        // A correct boundary and digest with a fabricated effective time is rejected.
+        store.write(valid);
+        var liedTime = new CheckpointPayload(new Journal.Anchor(valid.anchor().sequence(),
+            valid.anchor().effectiveTime() - 1, valid.anchor().offset(), valid.anchor().prefixDigest()),
+            valid.anchor().effectiveTime() - 1, valid.ledger(), valid.queue(), valid.offers(),
+            valid.leases(), valid.attempts());
+        store.write(liedTime);
+        try (var resumed = open(file, clock, store, 0)) {
+            assertStateEquals(baseline, resumed.audit());
+            equal(0L, resumed.audit().journal().skippedTransactions());
+        }
+    }
+
+    private static void checkpointTornTail(Path file) throws Exception {
+        var clock = new FixtureClock(30);
+        var store = new CheckpointStore(file.resolveSibling("snapshot.pmjc"));
+        try (var authority = open(file, clock, store, 0)) {
+            authority.capacity("cpu", 2);
+            request(authority, "a", "one", "cpu=1", 0, 100);
+        }
+        Authority.Audit baseline;
+        try (var reference = open(file, clock, store, 0)) {
+            baseline = reference.audit();
+        }
+        Authority.checkpoint(file, store);
+        long anchorOffset = store.load().anchor().offset();
+
+        // A later complete transaction lands after the checkpoint, then a torn frame is appended.
+        try (var resumed = open(file, clock, store, 0)) {
+            request(resumed, "a", "two", "cpu=1", 0, 100);
+        }
+        long cleanSize = Files.size(file);
+        // A frame header that promises more bytes than remain is a torn (incomplete) final frame.
+        var tornHeader = ByteBuffer.allocate(8).putInt(120).putInt(0).array();
+        Files.write(file, tornHeader, java.nio.file.StandardOpenOption.APPEND);
+        var torn = Authority.inspect(file);
+        equal(8L, torn.journal().discardedTailBytes());
+        equal(cleanSize + 8, Files.size(file));
+
+        // Shortcut recovery keeps the checkpoint binding, replays the later good frame and drops the torn tail.
+        try (var resumed = open(file, clock, store, 0)) {
+            var audit = resumed.audit();
+            equal(anchorOffset, audit.journal().checkpointOffset());
+            equal(store.load().anchor().sequence(), audit.journal().checkpointSeq());
+            equal(8L, audit.journal().discardedTailBytes());
+            equal(cleanSize, Files.size(file));
+            // Both the checkpointed ticket and the later one survive skipping the old prefix.
+            equal(1L, resumed.request("a", 1).ticket().id());
+            equal(Ticket.Stage.OFFERED, resumed.request("a", 2).ticket().stage());
+        }
+    }
+
+    private static void assertStateEquals(Authority.Audit expected, Authority.Audit actual) {
+        equal(expected.inventory(), actual.inventory());
+        equal(expected.quotas(), actual.quotas());
+        equal(expected.waiting(), actual.waiting());
+        equal(expected.offers(), actual.offers());
+        equal(expected.leases(), actual.leases());
+        equal(expected.attempts(), actual.attempts());
+        equal(expected.receipts(), actual.receipts());
+    }
+
     private static Authority open(Path file, FixtureClock clock) throws IOException {
         return Authority.open(file, clock, 20, FaultControl.disabled());
+    }
+
+    private static Authority open(Path file, FixtureClock clock, CheckpointStore store, long every) throws IOException {
+        return Authority.open(file, clock, 20, FaultControl.disabled(), store, every);
     }
 
     private static Authority.RequestView request(Authority authority, String tenant, String key,

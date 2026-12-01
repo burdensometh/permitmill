@@ -40,6 +40,23 @@ final class AuthorityState {
         return new AuthorityState(this);
     }
 
+    /** Reconstruct an authority state from a checkpoint snapshot and prove it is internally consistent. */
+    static AuthorityState restore(Ledger ledger, WaitingRoom queue, OfferTable offers,
+                                  LeaseTable leases, ActionTable attempts, long time) {
+        var restored = new AuthorityState(ledger, queue, offers, leases, attempts);
+        restored.verify(time);
+        return restored;
+    }
+
+    private AuthorityState(Ledger ledger, WaitingRoom queue, OfferTable offers,
+                           LeaseTable leases, ActionTable attempts) {
+        this.ledger = ledger;
+        this.queue = queue;
+        this.offers = offers;
+        this.leases = leases;
+        this.attempts = attempts;
+    }
+
     void replay(Batch batch) {
         for (Event event : batch.events()) {
             apply(batch.time(), batch.operation(), event);

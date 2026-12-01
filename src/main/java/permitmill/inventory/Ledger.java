@@ -2,6 +2,7 @@ package permitmill.inventory;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -33,6 +34,13 @@ public final class Ledger {
         reservations = new LinkedHashMap<>();
     }
 
+    private Ledger(QuotaBook quotas) {
+        this.quotas = Objects.requireNonNull(quotas);
+        capacity = new TreeMap<>();
+        occupied = new TreeMap<>();
+        reservations = new LinkedHashMap<>();
+    }
+
     private Ledger(Ledger original) {
         quotas = original.quotas.copy();
         capacity = new TreeMap<>(original.capacity);
@@ -42,6 +50,47 @@ public final class Ledger {
 
     public Ledger copy() {
         return new Ledger(this);
+    }
+
+    /** Rebuild a private stock ledger from a checkpoint snapshot. */
+    public static Ledger restore(Iterable<Map.Entry<String, Long>> capacities,
+                                 QuotaBook quotas,
+                                 Iterable<Reservation> reservationList) {
+        var restored = new Ledger(quotas);
+        for (Map.Entry<String, Long> entry : capacities) {
+            String name = entry.getKey();
+            long limit = entry.getValue();
+            Units.checkName(name);
+            if (limit < 0 || limit > Units.MAX_QUANTITY) {
+                throw new IllegalStateException("checkpoint capacity out of range");
+            }
+            if (!restored.capacity.containsKey(name) && restored.capacity.size() == Units.MAX_DIMENSIONS) {
+                throw new IllegalStateException("checkpoint exceeds resource limit");
+            }
+            restored.capacity.put(name, limit);
+        }
+        for (Reservation reservation : reservationList) {
+            if (restored.reservations.containsKey(reservation.ticketId())) {
+                throw new IllegalStateException("duplicate checkpoint reservation");
+            }
+            restored.requireKnown(reservation.units());
+            reservation.units().amounts().forEach((name, quantity) ->
+                restored.occupied.merge(name, quantity, Long::sum));
+            restored.reservations.put(reservation.ticketId(), reservation);
+        }
+        return restored;
+    }
+
+    public Iterable<Map.Entry<String, Long>> capacityEntries() {
+        return List.copyOf(capacity.entrySet());
+    }
+
+    public Iterable<Reservation> reservationList() {
+        return List.copyOf(reservations.values());
+    }
+
+    public QuotaBook quotaBook() {
+        return quotas;
     }
 
     public void configure(String resource, long limit) {

@@ -4,15 +4,16 @@ import permitmill.queue.Ticket;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
 /** Tenant-wide ceilings apply to all offered and active capacity. */
-final class QuotaBook {
+public final class QuotaBook {
     static final long UNLIMITED = -1;
 
-    record Key(String tenant, String resource) {
-        Key {
+    public record Key(String tenant, String resource) {
+        public Key {
             Ticket.checkIdentifier(tenant);
             Units.checkName(resource);
         }
@@ -33,6 +34,34 @@ final class QuotaBook {
 
     QuotaBook copy() {
         return new QuotaBook(this);
+    }
+
+    /** Rebuild a quota book from a checkpoint snapshot. */
+    public static QuotaBook restore(Iterable<Map.Entry<Key, Long>> configuredLimits,
+                                    Iterable<Map.Entry<Key, Long>> allocated) {
+        var restored = new QuotaBook();
+        for (Map.Entry<Key, Long> entry : configuredLimits) {
+            long limit = entry.getValue();
+            if (limit < 0 || limit > Units.MAX_QUANTITY) {
+                throw new IllegalStateException("checkpoint quota limit out of range");
+            }
+            restored.limits.put(entry.getKey(), limit);
+        }
+        for (Map.Entry<Key, Long> entry : allocated) {
+            if (entry.getValue() <= 0) {
+                throw new IllegalStateException("invalid checkpoint quota occupancy");
+            }
+            restored.allocated.put(entry.getKey(), entry.getValue());
+        }
+        return restored;
+    }
+
+    public Iterable<Map.Entry<Key, Long>> limitEntries() {
+        return List.copyOf(limits.entrySet());
+    }
+
+    public Iterable<Map.Entry<Key, Long>> allocatedEntries() {
+        return List.copyOf(allocated.entrySet());
     }
 
     void configure(Key key, long limit) {

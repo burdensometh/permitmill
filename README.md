@@ -41,9 +41,13 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | POST | `/v1/admin/capacity` | `resource`, `quantity` | Updated audited stock |
 | POST | `/v1/admin/quota` | `tenant`, `resource`, `limit` | Updated audited stock and quotas |
 | POST | `/v1/admin/revoke` | `term`, `key`, `reason` | Durable administrator revocation receipt |
-| GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases and attempts |
+| POST | `/v1/admin/protect` | `term`, `protected` | Term protection from shrink cancellation |
+| POST | `/v1/admin/shrink` | `key`, `capacity` | Chosen revocations and new capacity in one plan |
+| GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases, attempts and shrink plans |
 
 A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
+
+A shrink plan carries a request key and a comma-separated capacity vector in which zero is allowed, for example `cpu=1,io=0`. The authority applies the requested capacity, then revokes the fewest active terms needed to clear every resulting resource debt. Protected terms (`protected=true`) and unclaimed offers never take part in cancellation. At most 16 revocable terms are supported; when several plans use the same number of terms, the plan with the lexicographically smallest ascending term list wins. When no such plan exists the whole request is rejected and neither stock nor terms change. On success the new capacity, the chosen terms and their revocations commit in one durable transaction, and replaying the same key returns the original term list.
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
 

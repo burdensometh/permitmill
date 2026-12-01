@@ -68,12 +68,46 @@ def scenarios(jar, directory):
     print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation and audited occupancy")
 
 
+def shrink_scenarios(jar, directory):
+    with Fixture(jar, directory) as fixture:
+        with fixture.open("shrink", clock=700) as service:
+            # Tenant credentials cannot reach the admin shrink route.
+            service.request("alpha", "/v1/admin/shrink", {"key": "s", "capacity": "cpu=0"}, expected=403)
+            service.capacity("cpu", 2)
+            service.capacity("io", 2)
+            first = service.claim("alpha", service.submit("alpha", "a1", "cpu=1,io=1")["id"])
+            second = service.claim("beta", service.submit("beta", "b1", "cpu=1,io=1")["id"])
+            service.request("admin", "/v1/admin/protect", {"term": first["term"], "protected": "true"})
+            # One flexible term must absorb the whole cpu deficit because the protected
+            # term cannot be revoked.
+            plan = service.request("admin", "/v1/admin/shrink", {"key": "cut", "capacity": "cpu=1,io=2"})
+            assert plan["revokedTerms"] == [second["term"]]
+            assert plan["capacity"] == {"cpu": 1, "io": 2}
+            audit = service.audit()
+            assert audit["inventory"]["cpu"]["debt"] == 0 and audit["inventory"]["io"]["debt"] == 0
+            assert service.view("beta", service.submit("beta", "b1", "cpu=1,io=1")["id"])["stage"] == "CLAIMED"
+            # Nothing left to revoke for a second unit of debt.
+            service.request("admin", "/v1/admin/shrink", {"key": "late", "capacity": "cpu=0"}, expected=409)
+            # The same key replays the stored list; a changed payload is a conflict.
+            assert service.request("admin", "/v1/admin/shrink", {"key": "cut", "capacity": "io=2,cpu=1"}) == plan
+            service.request("admin", "/v1/admin/shrink", {"key": "cut", "capacity": "cpu=0,io=2"}, expected=409)
+            service.request("admin", "/v1/admin/shrink", {"key": "fresh", "capacity": "nope=1"}, expected=400)
+        replay = fixture.verify("shrink-replay")
+        assert replay["shrinkPlans"][0]["revokedTerms"] == [second["term"]]
+        with fixture.open("shrink-reopen", clock=700) as service:
+            assert service.request("admin", "/v1/admin/shrink", {"key": "cut", "capacity": "cpu=1,io=2"}) == plan
+            assert service.request("admin", "/v1/admin/shrink", {"key": "late", "capacity": "cpu=0"}, expected=409)
+            assert service.audit()["shrinkPlans"] == replay["shrinkPlans"]
+    print("PASS admin shrink plan selects protected-aware minimal terms, rejects whole on no solution and replays by key")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--jar", required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="permitmill-http-") as directory:
         scenarios(args.jar, directory)
+        shrink_scenarios(args.jar, directory)
 
 
 if __name__ == "__main__":

@@ -6,11 +6,19 @@ import permitmill.queue.Ticket;
 import permitmill.worker.Attempt;
 
 public sealed interface Event permits Event.Capacity, Event.Submit, Event.Reserve, Event.Claim,
-        Event.DropOffer, Event.Renew, Event.EndLease, Event.StartWork, Event.FinishWork, Event.Quota, Event.Revoke {
+        Event.DropOffer, Event.Renew, Event.EndLease, Event.StartWork, Event.FinishWork, Event.Quota, Event.Revoke,
+        Event.Shrink, Event.Protect {
     record Capacity(String resource, long quantity) implements Event {
     }
 
     record Quota(String tenant, String resource, long limit) implements Event {
+    }
+
+    record Shrink(String key, java.util.List<permitmill.inventory.CapacitySetting> capacity,
+                  java.util.List<Long> terms) implements Event {
+    }
+
+    record Protect(long term, boolean protectedTerm) implements Event {
     }
 
     record Submit(Ticket ticket) implements Event {

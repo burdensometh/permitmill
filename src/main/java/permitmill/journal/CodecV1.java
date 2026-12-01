@@ -121,6 +121,24 @@ final class CodecV1 {
                 text(out, revoke.key());
                 text(out, revoke.reason());
             }
+            case Event.Shrink shrink -> {
+                out.writeByte(12);
+                text(out, shrink.key());
+                out.writeByte(shrink.capacity().size());
+                for (var setting : shrink.capacity()) {
+                    text(out, setting.resource());
+                    out.writeLong(setting.quantity());
+                }
+                out.writeByte(shrink.terms().size());
+                for (long term : shrink.terms()) {
+                    out.writeLong(term);
+                }
+            }
+            case Event.Protect protect -> {
+                out.writeByte(13);
+                out.writeLong(protect.term());
+                out.writeBoolean(protect.protectedTerm());
+            }
             case Event.StartWork start -> {
                 out.writeByte(8);
                 out.writeLong(start.attempt());
@@ -150,6 +168,8 @@ final class CodecV1 {
             case 9 -> new Event.FinishWork(input.readLong(), outcome(input.readUnsignedByte()), text(input));
             case 10 -> new Event.Quota(text(input), text(input), input.readLong());
             case 11 -> new Event.Revoke(input.readLong(), text(input), text(input));
+            case 12 -> shrink(input);
+            case 13 -> new Event.Protect(input.readLong(), input.readBoolean());
             default -> throw new IOException("unknown event type");
         };
     }
@@ -180,6 +200,39 @@ final class CodecV1 {
             text(output, entry.getKey());
             output.writeLong(entry.getValue());
         }
+    }
+
+    private static Event shrink(DataInputStream input) throws IOException {
+        String key = text(input);
+        int dimension = input.readUnsignedByte();
+        if (dimension < 1 || dimension > Units.MAX_DIMENSIONS) {
+            throw new IOException("invalid shrink capacity size");
+        }
+        var capacity = new ArrayList<permitmill.inventory.CapacitySetting>(dimension);
+        String previous = "";
+        for (int i = 0; i < dimension; i++) {
+            String resource = text(input);
+            if (previous.compareTo(resource) >= 0) {
+                throw new IOException("shrink capacity is not canonical");
+            }
+            capacity.add(new permitmill.inventory.CapacitySetting(resource, input.readLong()));
+            previous = resource;
+        }
+        int count = input.readUnsignedByte();
+        if (count > permitmill.grant.ShrinkPlan.MAX_TERMS) {
+            throw new IOException("invalid shrink term count");
+        }
+        var terms = new ArrayList<Long>(count);
+        long prior = 0;
+        for (int i = 0; i < count; i++) {
+            long term = input.readLong();
+            if (term < 1 || term <= prior) {
+                throw new IOException("shrink terms are not ascending");
+            }
+            terms.add(term);
+            prior = term;
+        }
+        return new Event.Shrink(key, capacity, terms);
     }
 
     private static Units vector(DataInputStream input) throws IOException {
@@ -213,6 +266,8 @@ final class CodecV1 {
             case REOPEN -> 9;
             case QUOTA -> 10;
             case REVOKE -> 11;
+            case SHRINK -> 12;
+            case PROTECT -> 13;
         };
     }
 
@@ -229,6 +284,8 @@ final class CodecV1 {
             case 9 -> Batch.Operation.REOPEN;
             case 10 -> Batch.Operation.QUOTA;
             case 11 -> Batch.Operation.REVOKE;
+            case 12 -> Batch.Operation.SHRINK;
+            case 13 -> Batch.Operation.PROTECT;
             default -> throw new IOException("unknown operation");
         };
     }

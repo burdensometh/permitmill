@@ -33,6 +33,8 @@ public final class HttpGateway implements AutoCloseable {
     private static final Set<String> CAPACITY = Set.of("resource", "quantity");
     private static final Set<String> QUOTA = Set.of("tenant", "resource", "limit");
     private static final Set<String> REVOKE = Set.of("term", "key", "reason");
+    private static final Set<String> SHRINK = Set.of("key", "capacity");
+    private static final Set<String> PROTECT = Set.of("term", "protected");
     private static final Set<String> CLOCK = Set.of("millis");
 
     private final HttpServer http;
@@ -227,6 +229,21 @@ public final class HttpGateway implements AutoCloseable {
                     form.required("key"), form.required("reason"));
                 worker.cancelFenced(authority.tick());
                 yield ok(Representation.revocation(receipt));
+            }
+            case "shrink" -> {
+                method(exchange, "POST");
+                Form form = Form.read(exchange, SHRINK);
+                var plan = authority.shrink(form.required("key"),
+                    permitmill.inventory.CapacitySetting.parse(form.required("capacity")));
+                worker.cancelFenced(authority.tick());
+                yield ok(Representation.shrinkPlan(plan));
+            }
+            case "protect" -> {
+                method(exchange, "POST");
+                Form form = Form.read(exchange, PROTECT);
+                boolean protect = form.flag("protected");
+                var lease = authority.protect(form.number("term", 1, Long.MAX_VALUE), protect);
+                yield ok(Representation.lease(lease));
             }
             case "clock" -> {
                 if (fixtureClock == null) {

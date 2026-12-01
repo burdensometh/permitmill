@@ -38,6 +38,11 @@ final class TransactionShape {
                 require(batch.operation() == Batch.Operation.FINISH_WORK);
                 continue;
             }
+            if (event instanceof Event.Shrink) {
+                require(batch.operation() == Batch.Operation.SHRINK && !hasMutation);
+                hasMutation = true;
+                continue;
+            }
             if (hasMutation || offered && inventoryChange) {
                 invalid("invalid position for request mutation");
             }
@@ -56,6 +61,8 @@ final class TransactionShape {
             case Event.EndLease ignored -> Batch.Operation.RELEASE;
             case Event.Revoke ignored -> Batch.Operation.REVOKE;
             case Event.StartWork ignored -> Batch.Operation.START_WORK;
+            case Event.Shrink ignored -> Batch.Operation.SHRINK;
+            case Event.Protect ignored -> Batch.Operation.PROTECT;
             case Event.Reserve ignored -> throw new IllegalStateException("offer is an auxiliary event");
             case Event.DropOffer ignored -> throw new IllegalStateException("expiry is an auxiliary event");
             case Event.FinishWork ignored -> throw new IllegalStateException("work outcome is an auxiliary event");

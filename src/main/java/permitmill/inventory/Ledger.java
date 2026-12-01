@@ -135,6 +135,14 @@ public final class Ledger {
         return new Resource(limit, held, Math.max(0, limit - held), Math.max(0, held - limit));
     }
 
+    public Map<String, Long> capacities() {
+        return Collections.unmodifiableMap(new TreeMap<>(capacity));
+    }
+
+    public Map<String, Long> occupied() {
+        return Collections.unmodifiableMap(new TreeMap<>(occupied));
+    }
+
     public Units available() {
         var totals = new TreeMap<String, Long>();
         capacity.forEach((name, limit) -> {

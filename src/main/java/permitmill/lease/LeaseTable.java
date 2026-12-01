@@ -11,18 +11,21 @@ public final class LeaseTable {
     private final Map<Long, Lease> terms;
     private final Map<Receipt.Key, Receipt> receipts;
     private final Map<Long, Revocation> revocations;
+    private final java.util.Set<Long> protectedTerms;
     private long highestTerm;
 
     public LeaseTable() {
         terms = new LinkedHashMap<>();
         receipts = new LinkedHashMap<>();
         revocations = new LinkedHashMap<>();
+        protectedTerms = new java.util.LinkedHashSet<>();
     }
 
     private LeaseTable(LeaseTable original) {
         terms = new LinkedHashMap<>(original.terms);
         receipts = new LinkedHashMap<>(original.receipts);
         revocations = new LinkedHashMap<>(original.revocations);
+        protectedTerms = new java.util.LinkedHashSet<>(original.protectedTerms);
         highestTerm = original.highestTerm;
     }
 
@@ -119,6 +122,7 @@ public final class LeaseTable {
         } else if (!key.isEmpty()) {
             throw new IllegalStateException("only owner release uses a receipt key");
         }
+        protectedTerms.remove(term);
         terms.put(term, ended);
         return ended;
     }
@@ -127,12 +131,29 @@ public final class LeaseTable {
         return revocations.get(term);
     }
 
+    public boolean protectedTerm(long term) {
+        return protectedTerms.contains(term);
+    }
+
+    public void protect(long term, boolean protect) {
+        Lease lease = require(term);
+        if (!lease.active()) {
+            throw new IllegalStateException("cannot change protection on a terminal term");
+        }
+        if (protect) {
+            protectedTerms.add(term);
+        } else {
+            protectedTerms.remove(term);
+        }
+    }
+
     public Lease revoke(long term, String key, String reason, long now) {
         Lease ended = require(term).end(now, Lease.End.REVOKED);
         var result = new Revocation(term, key, reason, now, ended.expiresAt());
         if (revocations.putIfAbsent(term, result) != null) {
             throw new IllegalStateException("duplicate revocation receipt");
         }
+        protectedTerms.remove(term);
         terms.put(term, ended);
         return ended;
     }

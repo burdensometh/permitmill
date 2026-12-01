@@ -2,6 +2,7 @@ package permitmill.grant.http;
 
 import permitmill.grant.Authority;
 import permitmill.grant.Offer;
+import permitmill.grant.ShrinkPlan;
 import permitmill.inventory.Ledger;
 import permitmill.journal.Journal;
 import permitmill.lease.Lease;
@@ -68,11 +69,19 @@ public final class Representation {
             "effectiveAt", receipt.effectiveAt(), "priorDeadline", receipt.priorDeadline(), "outcome", "REVOKED");
     }
 
+    public static Map<String, Object> shrinkPlan(ShrinkPlan plan) {
+        var capacity = new TreeMap<String, Object>();
+        plan.capacity().forEach(setting -> capacity.put(setting.resource(), setting.quantity()));
+        return object("key", plan.key(), "capacity", capacity, "revokedTerms", plan.terms(),
+            "effectiveAt", plan.effectiveAt());
+    }
+
     public static Map<String, Object> audit(Authority.Audit audit) {
         return object("now", audit.now(), "journal", journal(audit.journal()), "inventory", inventory(audit.inventory()),
             "quotas", quotas(audit.quotas()), "waiting", audit.waiting(), "offers", audit.offers().stream().map(Representation::offer).toList(),
             "leases", audit.leases().stream().map(Representation::lease).toList(),
-            "attempts", audit.attempts().stream().map(Representation::attempt).toList(), "receipts", audit.receipts());
+            "attempts", audit.attempts().stream().map(Representation::attempt).toList(), "receipts", audit.receipts(),
+            "shrinkPlans", audit.shrinkPlans().stream().map(Representation::shrinkPlan).toList());
     }
 
     public static Map<String, Object> journal(Journal.Metadata metadata) {

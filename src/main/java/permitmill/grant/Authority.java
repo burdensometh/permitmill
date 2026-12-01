@@ -1,5 +1,6 @@
 package permitmill.grant;
 
+import permitmill.inventory.CapacitySetting;
 import permitmill.inventory.Ledger;
 import permitmill.inventory.Units;
 import permitmill.journal.Batch;
@@ -21,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.function.Function;
 
 import static permitmill.journal.Batch.Operation;
@@ -42,9 +44,9 @@ public final class Authority implements AutoCloseable {
 
     public record Audit(long now, Journal.Metadata journal, Map<String, Ledger.Resource> inventory,
                         Map<String, Map<String, Ledger.Quota>> quotas, List<Long> waiting, List<Offer> offers, List<Lease> leases,
-                        List<Attempt> attempts, int receipts) {
+                        List<Attempt> attempts, int receipts, List<ShrinkPlan> shrinkPlans) {
         private Audit withJournal(Journal.Metadata metadata) {
-            return new Audit(now, metadata, inventory, quotas, waiting, offers, leases, attempts, receipts);
+            return new Audit(now, metadata, inventory, quotas, waiting, offers, leases, attempts, receipts, shrinkPlans);
         }
     }
 
@@ -154,6 +156,60 @@ public final class Authority implements AutoCloseable {
             }
             tx.schedule();
             return null;
+        });
+    }
+
+    /**
+     * Apply an absolute shrink to several resources, cancelling the fewest active,
+     * revocable terms needed to clear every resulting capacity debt. Protected terms
+     * and unclaimed offers are never candidates. The plan is recorded under its key;
+     * replaying the same key returns the original term list.
+     */
+    public synchronized ShrinkPlan shrink(String key, List<CapacitySetting> capacity) throws IOException {
+        Ticket.checkIdentifier(key);
+        List<CapacitySetting> requested = ShrinkPlan.canonical(capacity);
+        if (requested.isEmpty()) {
+            throw new IllegalArgumentException("shrink capacity is required");
+        }
+        return transact(Operation.SHRINK, tx -> {
+            ShrinkPlan previous = tx.state.shrinks.get(key);
+            if (previous != null) {
+                if (!previous.capacity().equals(requested)) {
+                    throw ApiFailure.conflict("shrink key was already used with different parameters");
+                }
+                return previous;
+            }
+            for (CapacitySetting setting : requested) {
+                if (!tx.state.ledger.has(setting.resource())) {
+                    throw new IllegalArgumentException("unconfigured resource: " + setting.resource());
+                }
+            }
+            List<Long> terms = tx.planShrink(requested);
+            tx.add(new Event.Shrink(key, requested, terms));
+            for (long term : terms) {
+                tx.fenceWork(term);
+            }
+            tx.schedule();
+            return tx.state.shrinks.get(key);
+        });
+    }
+
+    /** Mark or clear an active term's protection from shrink-plan cancellation. */
+    public synchronized Lease protect(long term, boolean protect) throws IOException {
+        return transact(Operation.PROTECT, tx -> {
+            Lease lease = tx.state.leases.get(term);
+            if (lease == null) {
+                throw ApiFailure.notFound("lease was not found");
+            }
+            boolean current = tx.state.leases.protectedTerm(term);
+            if (current == protect) {
+                return lease;
+            }
+            if (!lease.usableAt(tx.time)) {
+                throw ApiFailure.conflict("lease is no longer active");
+            }
+            tx.add(new Event.Protect(term, protect));
+            return tx.state.leases.get(term);
         });
     }
 
@@ -341,7 +397,7 @@ public final class Authority implements AutoCloseable {
         state.verify(time);
         return new Audit(time, metadata, state.ledger.snapshot(), state.ledger.quotaSnapshot(),
             state.queue.waiting().stream().map(Ticket::id).toList(), state.offers.current(),
-            state.leases.history(), state.attempts.history(), state.leases.receiptCount());
+            state.leases.history(), state.attempts.history(), state.leases.receiptCount(), state.shrinks.all());
     }
 
     private <T> T transact(Operation operation, Function<Transaction, T> body) throws IOException {
@@ -350,7 +406,9 @@ public final class Authority implements AutoCloseable {
         }
         observedTime = Math.max(observedTime, clock.millis());
         var tx = new Transaction(state.copy(), operation, observedTime);
-        tx.sweep(operation != Operation.CAPACITY && operation != Operation.QUOTA);
+        // Capacity, quota and shrink change the ceiling, so they must not promote
+        // waiting tickets into offers under the old capacity before the plan applies.
+        tx.sweep(operation != Operation.CAPACITY && operation != Operation.QUOTA && operation != Operation.SHRINK);
         T result;
         try {
             result = body.apply(tx);
@@ -433,6 +491,35 @@ public final class Authority implements AutoCloseable {
             if (attempt != null && attempt.running()) {
                 add(new Event.FinishWork(attempt.id(), Attempt.Outcome.FENCED, ""));
             }
+        }
+
+        /**
+         * Choose the minimal ascending term set to cancel for the proposed capacity.
+         * Occupancy is read from the ledger, which already includes offers and active
+         * leases; protected terms and offered tickets are removed from the candidates.
+         */
+        List<Long> planShrink(List<CapacitySetting> requested) {
+            var capacity = new TreeMap<>(state.ledger.capacities());
+            for (CapacitySetting setting : requested) {
+                capacity.put(setting.resource(), setting.quantity());
+            }
+            var candidates = new ArrayList<ShrinkSolver.Candidate>();
+            for (Lease lease : state.leases.history()) {
+                if (!lease.active() || state.leases.protectedTerm(lease.term())) {
+                    continue;
+                }
+                Ticket ticket = state.queue.require(lease.ticketId());
+                candidates.add(new ShrinkSolver.Candidate(lease.term(), ticket.reservation().units()));
+            }
+            if (candidates.size() > ShrinkSolver.MAX_CANDIDATES) {
+                throw ApiFailure.limit("shrink plan supports at most " + ShrinkSolver.MAX_CANDIDATES
+                    + " revocable terms");
+            }
+            List<Long> terms = ShrinkSolver.solve(capacity, state.ledger.occupied(), candidates);
+            if (terms == null) {
+                throw ApiFailure.conflict("no shrink plan clears every capacity debt");
+            }
+            return terms;
         }
 
         Ticket ownedTicket(String tenant, long id) {

@@ -75,6 +75,15 @@ final class Form {
         return value == null ? fallback : (int) parseNumber(value, name, min, max);
     }
 
+    boolean flag(String name) {
+        String value = required(name);
+        return switch (value) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException("boolean field out of range: " + name);
+        };
+    }
+
     static long parseNumber(String value, String name, long min, long max) {
         try {
             if (!value.matches("-?(0|[1-9][0-9]{0,18})")) {

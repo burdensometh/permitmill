@@ -1,5 +1,6 @@
 package permitmill.grant;
 
+import permitmill.inventory.CapacitySetting;
 import permitmill.inventory.Ledger;
 import permitmill.journal.Batch;
 import permitmill.journal.Event;
@@ -19,6 +20,7 @@ final class AuthorityState {
     final OfferTable offers;
     final LeaseTable leases;
     final ActionTable attempts;
+    final ShrinkBook shrinks;
 
     AuthorityState() {
         ledger = new Ledger();
@@ -26,6 +28,7 @@ final class AuthorityState {
         offers = new OfferTable();
         leases = new LeaseTable();
         attempts = new ActionTable();
+        shrinks = new ShrinkBook();
     }
 
     private AuthorityState(AuthorityState original) {
@@ -34,6 +37,7 @@ final class AuthorityState {
         offers = original.offers.copy();
         leases = original.leases.copy();
         attempts = original.attempts.copy();
+        shrinks = original.shrinks.copy();
     }
 
     AuthorityState copy() {
@@ -79,6 +83,21 @@ final class AuthorityState {
                 require(operation == Batch.Operation.REVOKE, "revocation operation mismatch");
                 var lease = leases.revoke(revoke.term(), revoke.key(), revoke.reason(), time);
                 ledger.release(queue.require(lease.ticketId()).reservation());
+            }
+            case Event.Shrink shrink -> {
+                require(operation == Batch.Operation.SHRINK, "shrink operation mismatch");
+                for (CapacitySetting setting : shrink.capacity()) {
+                    ledger.configure(setting.resource(), setting.quantity());
+                }
+                for (long term : shrink.terms()) {
+                    var lease = leases.revoke(term, shrink.key(), ShrinkPlan.REASON, time);
+                    ledger.release(queue.require(lease.ticketId()).reservation());
+                }
+                shrinks.record(new ShrinkPlan(shrink.key(), shrink.capacity(), shrink.terms(), time));
+            }
+            case Event.Protect protect -> {
+                require(operation == Batch.Operation.PROTECT, "protection operation mismatch");
+                leases.protect(protect.term(), protect.protectedTerm());
             }
             case Event.StartWork start -> {
                 require(operation == Batch.Operation.START_WORK, "start operation mismatch");
@@ -146,6 +165,7 @@ final class AuthorityState {
         }
         ledger.verify(reservations);
         require(queue.nextEligible(ledger) == null, "eligible waiting ticket was never offered");
+        verifyShrinks();
         attempts.verify();
         for (var attempt : attempts.history()) {
             Lease lease = leases.require(attempt.term());
@@ -155,6 +175,18 @@ final class AuthorityState {
             } else if (attempt.outcome() == Attempt.Outcome.SUCCEEDED || attempt.outcome() == Attempt.Outcome.FAILED) {
                 Lease.End expected = attempt.outcome() == Attempt.Outcome.SUCCEEDED ? Lease.End.WORK_SUCCEEDED : Lease.End.WORK_FAILED;
                 require(lease.end() == expected && lease.endedAt() == attempt.endedAt(), "settlement is incomplete");
+            }
+        }
+    }
+
+    private void verifyShrinks() {
+        for (ShrinkPlan plan : shrinks.all()) {
+            require(plan.effectiveAt() >= 0, "shrink plan has an invalid time");
+            for (long term : plan.terms()) {
+                var receipt = leases.revocation(term);
+                require(receipt != null && receipt.key().equals(plan.key())
+                    && receipt.reason().equals(ShrinkPlan.REASON) && receipt.effectiveAt() == plan.effectiveAt(),
+                    "shrink plan revocation is missing or inconsistent");
             }
         }
     }

@@ -171,6 +171,9 @@ class Running:
     def renew(self, role, term, key, extension):
         return self.request(role, f"/v1/leases/{term}/renew", {"key": key, "extension": extension})
 
+    def augment(self, role, term, key, units):
+        return self.request(role, f"/v1/leases/{term}/augment", {"key": key, "units": units})
+
     def release(self, role, term, key):
         return self.request(role, f"/v1/leases/{term}/release", {"key": key})
 

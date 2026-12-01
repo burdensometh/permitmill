@@ -121,6 +121,13 @@ final class CodecV1 {
                 text(out, revoke.key());
                 text(out, revoke.reason());
             }
+            case Event.Augment augment -> {
+                out.writeByte(12);
+                out.writeLong(augment.term());
+                text(out, augment.key());
+                vector(out, augment.addition());
+                vector(out, augment.total());
+            }
             case Event.StartWork start -> {
                 out.writeByte(8);
                 out.writeLong(start.attempt());
@@ -150,6 +157,7 @@ final class CodecV1 {
             case 9 -> new Event.FinishWork(input.readLong(), outcome(input.readUnsignedByte()), text(input));
             case 10 -> new Event.Quota(text(input), text(input), input.readLong());
             case 11 -> new Event.Revoke(input.readLong(), text(input), text(input));
+            case 12 -> new Event.Augment(input.readLong(), text(input), vector(input), vector(input));
             default -> throw new IOException("unknown event type");
         };
     }
@@ -213,6 +221,7 @@ final class CodecV1 {
             case REOPEN -> 9;
             case QUOTA -> 10;
             case REVOKE -> 11;
+            case AUGMENT -> 12;
         };
     }
 
@@ -229,6 +238,7 @@ final class CodecV1 {
             case 9 -> Batch.Operation.REOPEN;
             case 10 -> Batch.Operation.QUOTA;
             case 11 -> Batch.Operation.REVOKE;
+            case 12 -> Batch.Operation.AUGMENT;
             default -> throw new IOException("unknown operation");
         };
     }

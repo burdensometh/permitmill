@@ -1,5 +1,6 @@
 package permitmill.lease;
 
+import permitmill.inventory.Units;
 import permitmill.queue.Ticket;
 
 import java.util.ArrayList;
@@ -10,18 +11,22 @@ import java.util.Map;
 public final class LeaseTable {
     private final Map<Long, Lease> terms;
     private final Map<Receipt.Key, Receipt> receipts;
+    private final Map<Augmentation.Key, Augmentation> augmentations;
     private final Map<Long, Revocation> revocations;
     private long highestTerm;
 
     public LeaseTable() {
         terms = new LinkedHashMap<>();
         receipts = new LinkedHashMap<>();
+        augmentations = new LinkedHashMap<>();
         revocations = new LinkedHashMap<>();
+        highestTerm = 0;
     }
 
     private LeaseTable(LeaseTable original) {
         terms = new LinkedHashMap<>(original.terms);
         receipts = new LinkedHashMap<>(original.receipts);
+        augmentations = new LinkedHashMap<>(original.augmentations);
         revocations = new LinkedHashMap<>(original.revocations);
         highestTerm = original.highestTerm;
     }
@@ -87,7 +92,29 @@ public final class LeaseTable {
     }
 
     public int receiptCount() {
-        return receipts.size() + revocations.size();
+        return receipts.size() + augmentations.size() + revocations.size();
+    }
+
+    public Augmentation augmentation(Augmentation.Key id) {
+        return augmentations.get(id);
+    }
+
+    public List<Augmentation> augmentations() {
+        return List.copyOf(augmentations.values());
+    }
+
+    /** Apply a durable augmentation: the lease keeps its term and deadline while its vector grows. */
+    public Augmentation augment(long term, String key, Units addition, long now) {
+        Lease lease = require(term);
+        var identity = new Augmentation.Key(term, key);
+        if (augmentations.containsKey(identity)) {
+            throw new IllegalStateException("duplicate augmentation receipt");
+        }
+        Lease next = lease.grow(lease.units().plus(addition));
+        var receipt = new Augmentation(term, key, addition, next.units(), now, next.expiresAt());
+        augmentations.put(identity, receipt);
+        terms.put(term, next);
+        return receipt;
     }
 
     public long proposedDeadline(Lease lease, long now, long extension) {

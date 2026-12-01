@@ -33,6 +33,7 @@ public final class AuthorityTest {
         run("concurrent claim and competing capacity", AuthorityTest::competing);
         run("quota shrink and durable debt", AuthorityTest::quota);
         run("release receipts survive reopens", AuthorityTest::receipts);
+        run("augmentation keeps term and deadline, all-or-nothing", AuthorityTest::augment);
         run("absolute expiry, renew key and term fencing", AuthorityTest::expiry);
         run("offer expiry hands off exactly once", AuthorityTest::offerExpiry);
         run("lease expiry during capacity update obeys new limit", AuthorityTest::expiryOnShrink);
@@ -146,6 +147,104 @@ public final class AuthorityTest {
             again.quota("a", "cpu", -1);
             equal(Ticket.Stage.OFFERED, again.request("a", 2).ticket().stage());
         }
+    }
+
+    private static void augment(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        permitmill.lease.Augmentation saved;
+        AugmentState holder = new AugmentState();
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 3);
+            authority.capacity("io", 3);
+            authority.quota("a", "cpu", 2);
+            request(authority, "a", "base", "cpu=1", 0, 200);
+            var lease = authority.claim("a", 1).lease();
+            long expiresAt = lease.expiresAt();
+            saved = authority.augment("a", lease.term(), "more", Units.parse("cpu=1,io=1"));
+            equal(lease.term(), saved.term());
+            equal(expiresAt, saved.expiresAt());
+            equal("cpu=1,io=1", saved.addition().toString());
+            equal("cpu=2,io=1", saved.total().toString());
+            equal(saved, authority.augment("a", lease.term(), "more", Units.parse("cpu=1,io=1")));
+            rejects(ApiFailure.class, () -> authority.augment("a", lease.term(), "more", Units.parse("cpu=2")));
+            equal(2L, authority.audit().inventory().get("cpu").occupied());
+            equal(1L, authority.audit().inventory().get("io").occupied());
+            equal(2L, authority.audit().quotas().get("a").get("cpu").occupied());
+            equal("cpu=2,io=1", authority.proof("a", lease.term()).held().toString());
+            // Global free cpu is 1 but the tenant quota is exhausted: the whole group is refused.
+            rejects(ApiFailure.class, () -> authority.augment("a", lease.term(), "quota", Units.parse("cpu=1")));
+            equal(2L, authority.audit().inventory().get("cpu").occupied());
+            holder.saved = saved;
+            holder.term = lease.term();
+            holder.expiresAt = expiresAt;
+        }
+        try (var authority = open(file, clock)) {
+            equal(holder.saved, authority.augment("a", holder.term, "more", Units.parse("cpu=1,io=1")));
+            equal("cpu=2,io=1", authority.lease("a", holder.term).units().toString());
+            equal("cpu=2,io=1", authority.proof("a", holder.term).held().toString());
+            // Lift the tenant quota, then a second tenant claims the remaining cpu unit.
+            authority.quota("a", "cpu", -1);
+            request(authority, "b", "other", "cpu=1", 0, 200);
+            var other = authority.claim("b", 2).lease();
+            equal(2L, authority.audit().inventory().get("io").available());
+            // Competing augmentations for the last two io units: only the first charge wins.
+            var winner = authority.augment("a", holder.term, "io2", Units.parse("io=2"));
+            equal(saved.term(), winner.term());
+            equal(3L, authority.audit().inventory().get("io").occupied());
+            rejects(ApiFailure.class, () -> authority.augment("b", other.term(), "io2", Units.parse("io=2")));
+            equal(3L, authority.audit().inventory().get("io").occupied());
+            equal(winner, authority.augment("a", holder.term, "io2", Units.parse("io=2")));
+            authority.release("a", holder.term, "end");
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+            equal(0L, authority.audit().inventory().get("io").occupied());
+            clock.advanceTo(holder.expiresAt);
+            rejects(ApiFailure.class, () -> authority.augment("a", holder.term, "late", Units.parse("cpu=1")));
+        }
+        augmentContention(file.resolveSibling(file.getFileName() + "-race"));
+    }
+
+    private static void augmentContention(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(7));
+                var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            authority.capacity("cpu", 3);
+            request(authority, "a", "one", "cpu=1", 0, 500);
+            request(authority, "b", "two", "cpu=1", 0, 500);
+            long first = authority.claim("a", 1).lease().term();
+            long second = authority.claim("b", 2).lease().term();
+            equal(1L, authority.audit().inventory().get("cpu").available());
+            var go = new CountDownLatch(1);
+            var attempts = new ArrayList<Callable<Boolean>>();
+            attempts.add(() -> {
+                go.await();
+                return chargeable(authority, "a", first, "grow", "cpu=1");
+            });
+            attempts.add(() -> {
+                go.await();
+                return chargeable(authority, "b", second, "grow", "cpu=1");
+            });
+            var left = threads.submit(attempts.get(0));
+            var right = threads.submit(attempts.get(1));
+            go.countDown();
+            int won = (left.get() ? 1 : 0) + (right.get() ? 1 : 0);
+            equal(1, won);
+            equal(3L, authority.audit().inventory().get("cpu").occupied());
+        }
+    }
+
+    private static boolean chargeable(Authority authority, String tenant, long term, String key, String units)
+            throws IOException {
+        try {
+            authority.augment(tenant, term, key, Units.parse(units));
+            return true;
+        } catch (ApiFailure refused) {
+            return false;
+        }
+    }
+
+    private static final class AugmentState {
+        private permitmill.lease.Augmentation saved;
+        private long term;
+        private long expiresAt;
     }
 
     private static void receipts(Path file) throws Exception {

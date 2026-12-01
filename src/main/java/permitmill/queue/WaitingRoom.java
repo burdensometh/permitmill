@@ -1,6 +1,7 @@
 package permitmill.queue;
 
 import permitmill.inventory.Ledger;
+import permitmill.inventory.Units;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -63,6 +64,15 @@ public final class WaitingRoom {
 
     public void transition(long id, Ticket.Stage stage) {
         tickets.put(id, require(id).changeStage(stage));
+    }
+
+    /** Grow a claimed ticket's reserved vector after an augmentation; the stage and identity are kept. */
+    public void grow(long id, Units total) {
+        Ticket ticket = require(id);
+        if (ticket.stage() != Ticket.Stage.CLAIMED || !total.covers(ticket.requested()) || total.equals(ticket.requested())) {
+            throw new IllegalStateException("only a claimed ticket may grow");
+        }
+        tickets.put(id, ticket.withRequested(total));
     }
 
     public List<Ticket> waiting() {

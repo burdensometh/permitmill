@@ -28,6 +28,7 @@ public final class HttpGateway implements AutoCloseable {
     private static final Pattern SAFE_PATH = Pattern.compile("/[a-z0-9/-]{1,127}");
     private static final Set<String> SUBMIT = Set.of("key", "units", "priority", "duration");
     private static final Set<String> RENEW = Set.of("key", "extension");
+    private static final Set<String> AUGMENT = Set.of("key", "units");
     private static final Set<String> RELEASE = Set.of("key");
     private static final Set<String> START = Set.of("payload");
     private static final Set<String> CAPACITY = Set.of("resource", "quantity");
@@ -172,6 +173,12 @@ public final class HttpGateway implements AutoCloseable {
                 Form form = Form.read(exchange, RENEW);
                 long extension = form.number("extension", Ticket.MIN_DURATION, Ticket.MAX_DURATION);
                 yield ok(Representation.receipt(authority.renew(tenant, term, form.required("key"), extension)));
+            }
+            case "augment" -> {
+                method(exchange, "POST");
+                Form form = Form.read(exchange, AUGMENT);
+                yield ok(Representation.augmentation(authority.augment(tenant, term, form.required("key"),
+                    Units.parse(form.required("units")))));
             }
             case "release" -> {
                 method(exchange, "POST");

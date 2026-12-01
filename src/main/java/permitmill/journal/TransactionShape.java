@@ -55,6 +55,7 @@ final class TransactionShape {
             case Event.Renew ignored -> Batch.Operation.RENEW;
             case Event.EndLease ignored -> Batch.Operation.RELEASE;
             case Event.Revoke ignored -> Batch.Operation.REVOKE;
+            case Event.Augment ignored -> Batch.Operation.AUGMENT;
             case Event.StartWork ignored -> Batch.Operation.START_WORK;
             case Event.Reserve ignored -> throw new IllegalStateException("offer is an auxiliary event");
             case Event.DropOffer ignored -> throw new IllegalStateException("expiry is an auxiliary event");

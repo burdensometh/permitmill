@@ -35,6 +35,7 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | GET | `/v1/leases/{term}` | | Lease and terminal outcome |
 | GET | `/v1/leases/{term}/proof` | | Ledger-verified held units, term and observed journal sequence |
 | POST | `/v1/leases/{term}/renew` | `key`, `extension` | Durable renewal receipt |
+| POST | `/v1/leases/{term}/augment` | `key`, `units` | Durable augmentation receipt |
 | POST | `/v1/leases/{term}/release` | `key` | Durable release receipt |
 | POST | `/v1/leases/{term}/work` | `payload` | Controlled child attempt |
 | GET | `/v1/attempts/{id}` | | Attempt result and proof |
@@ -44,6 +45,8 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases and attempts |
 
 A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
+
+An active term can be augmented with an additional vector keyed by `key`. The term number and original deadline are reused; the held total grows by the addition. The whole addition must fit both the remaining global capacity and the tenant quota for every resource it names, or no unit is charged. When competing augmentations target the same remaining stock, only the one that can truly be charged succeeds; a repeated key on the same term with the same addition replays the stored receipt, while a different addition under that key conflicts. Occupancy proof, reopen replay and final release reconcile against the grown total.
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
 

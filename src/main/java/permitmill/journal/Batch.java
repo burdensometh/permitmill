@@ -5,7 +5,7 @@ import java.util.Objects;
 
 public record Batch(long seq, long time, Operation operation, List<Event> events) {
     public enum Operation {
-        CAPACITY, SUBMIT, CLAIM, RENEW, RELEASE, TICK, START_WORK, FINISH_WORK, REOPEN, QUOTA, REVOKE
+        CAPACITY, SUBMIT, CLAIM, RENEW, RELEASE, TICK, START_WORK, FINISH_WORK, REOPEN, QUOTA, REVOKE, AUGMENT
     }
 
     public Batch {

@@ -35,6 +35,16 @@ def scenarios(jar, directory):
             service.request("beta", f"/v1/leases/{lease['term']}/proof", expected=404)
             service.request("beta", f"/v1/leases/{lease['term']}", expected=404)
             service.request("beta", f"/v1/leases/{lease['term']}/work", {"payload": "forbidden"}, expected=404)
+            service.capacity("cpu", 2)
+            grown = service.augment("alpha", lease["term"], "more", "cpu=1")
+            assert grown["term"] == lease["term"] and grown["expiresAt"] == lease["expiresAt"]
+            assert grown["addition"] == {"cpu": 1} and grown["units"] == {"cpu": 2, "io": 1}
+            assert service.augment("alpha", lease["term"], "more", "cpu=1") == grown
+            service.request("alpha", f"/v1/leases/{lease['term']}/augment", {"key": "more", "units": "cpu=2"}, expected=409)
+            service.request("beta", f"/v1/leases/{lease['term']}/augment", {"key": "steal", "units": "cpu=1"}, expected=404)
+            grown_proof = service.request("alpha", f"/v1/leases/{lease['term']}/proof")
+            assert grown_proof["heldUnits"] == {"cpu": 2, "io": 1}
+            assert service.audit()["inventory"]["cpu"]["occupied"] == 2
             first = service.launch("alpha", lease["term"], "fixed payload")
             assert first["outcome"] == "RUNNING"
             assert service.launch("alpha", lease["term"], "fixed payload")["id"] == first["id"]
@@ -62,10 +72,13 @@ def scenarios(jar, directory):
             proof = service.request("beta", f"/v1/leases/{to_revoke['term']}/proof")
             assert proof["heldUnits"] == {} and proof["lease"]["outcome"] == "REVOKED"
             assert service.action("beta", attempt["id"])["outcome"] == "FENCED"
-        assert fixture.verify("http-replay")["attempts"][-1]["outcome"] == "FENCED"
+        replayed = fixture.verify("http-replay")
+        assert replayed["attempts"][-1]["outcome"] == "FENCED"
+        grown_lease = next(item for item in replayed["leases"] if item["term"] == lease["term"])
+        assert grown_lease["units"] == {"cpu": 2, "io": 1}
         with fixture.open("http-reopen", clock=600) as service:
             assert service.request("admin", "/v1/admin/revoke", revocation) == revoked
-    print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation and audited occupancy")
+    print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation, augmentation and audited occupancy")
 
 
 def main():

@@ -109,6 +109,25 @@ public final class Ledger {
         }
     }
 
+    /**
+     * Expand a recorded reservation by a vector in one step, keeping its ticket identity.
+     * The addition must fit both the global free quantity and the tenant quota for every resource,
+     * or nothing is charged.
+     */
+    public Reservation augment(Reservation expected, Units addition) {
+        Reservation current = reservations.get(expected.ticketId());
+        requireKnown(addition);
+        if (!Objects.equals(current, expected) || !canReserve(expected.tenant(), addition)) {
+            throw new IllegalStateException("augmentation conflicts with capacity or identity");
+        }
+        Reservation next = new Reservation(expected.ticketId(), expected.tenant(), expected.units().plus(addition));
+        addition.amounts().forEach((name, quantity) -> occupied.merge(name, quantity, Math::addExact));
+        quotas.remove(current);
+        quotas.add(next);
+        reservations.put(next.ticketId(), next);
+        return next;
+    }
+
     public void release(Reservation expected) {
         requireReservation(expected);
         expected.units().amounts().forEach((name, amount) -> {

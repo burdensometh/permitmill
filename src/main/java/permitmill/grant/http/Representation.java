@@ -4,6 +4,7 @@ import permitmill.grant.Authority;
 import permitmill.grant.Offer;
 import permitmill.inventory.Ledger;
 import permitmill.journal.Journal;
+import permitmill.lease.Augmentation;
 import permitmill.lease.Lease;
 import permitmill.lease.Receipt;
 import permitmill.lease.Revocation;
@@ -55,6 +56,12 @@ public final class Representation {
         return object("term", receipt.term(), "kind", receipt.kind().name(), "key", receipt.key(),
             "argument", receipt.argument(), "effectiveAt", receipt.effectiveAt(), "expiresAt", receipt.expiresAt(),
             "outcome", receipt.outcome().name());
+    }
+
+    public static Map<String, Object> augmentation(Augmentation receipt) {
+        return object("term", receipt.term(), "kind", "AUGMENT", "key", receipt.key(),
+            "addition", receipt.addition().amounts(), "units", receipt.total().amounts(),
+            "effectiveAt", receipt.effectiveAt(), "expiresAt", receipt.expiresAt(), "outcome", "ACTIVE");
     }
 
     public static Map<String, Object> proof(Authority.OccupancyProof proof) {

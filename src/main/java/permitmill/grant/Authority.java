@@ -6,6 +6,7 @@ import permitmill.journal.Batch;
 import permitmill.journal.Event;
 import permitmill.journal.FaultControl;
 import permitmill.journal.Journal;
+import permitmill.lease.Augmentation;
 import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
 import permitmill.lease.Receipt;
@@ -200,6 +201,36 @@ public final class Authority implements AutoCloseable {
             tx.closeLease(term, Lease.End.RELEASED, key);
             tx.schedule();
             return tx.state.leases.receipt(identity);
+        });
+    }
+
+    public synchronized Augmentation augment(String tenant, long term, String key, Units addition) throws IOException {
+        if (addition.isEmpty()) {
+            throw new IllegalArgumentException("augmentation needs at least one unit");
+        }
+        var identity = new Augmentation.Key(term, key);
+        return transact(Operation.AUGMENT, tx -> {
+            Lease lease = tx.ownedLease(tenant, term);
+            Augmentation previous = tx.state.leases.augmentation(identity);
+            if (previous != null) {
+                if (!previous.addition().equals(addition)) {
+                    throw ApiFailure.conflict("augmentation key was already used with different parameters");
+                }
+                return previous;
+            }
+            if (!lease.usableAt(tx.time)) {
+                throw ApiFailure.conflict("lease is no longer active");
+            }
+            if (tx.state.leases.receiptCount() >= MAX_RENEW_RECEIPTS) {
+                throw ApiFailure.limit("augmentation receipt history limit reached");
+            }
+            tx.state.ledger.requireKnown(addition);
+            if (!tx.state.ledger.canReserve(tenant, addition)) {
+                throw ApiFailure.conflict("capacity or quota does not cover the augmentation");
+            }
+            Units total = lease.units().plus(addition);
+            tx.add(new Event.Augment(term, key, addition, total));
+            return tx.state.leases.augmentation(identity);
         });
     }
 

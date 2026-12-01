@@ -59,6 +59,23 @@ public record Units(Map<String, Long> amounts) {
         return true;
     }
 
+    /** True when this vector contains at least every unit recorded in the base vector. */
+    public boolean covers(Units base) {
+        for (var entry : base.amounts.entrySet()) {
+            if (entry.getValue() > get(entry.getKey())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Sum of two vectors; every component stays within the canonical quantity bound. */
+    public Units plus(Units other) {
+        var sum = new TreeMap<String, Long>(amounts);
+        other.amounts.forEach((name, quantity) -> sum.merge(name, quantity, Math::addExact));
+        return new Units(sum);
+    }
+
     public static Units parse(String text) {
         if (text.isEmpty()) {
             return EMPTY;

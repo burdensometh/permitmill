@@ -43,6 +43,14 @@ public record Lease(long term, long ticketId, String tenant, Units units, long b
         return new Lease(term, ticketId, tenant, units, beganAt, deadline, -1, End.ACTIVE);
     }
 
+    /** Replace the held vector with a strictly larger total, keeping term identity and deadline. */
+    public Lease grow(Units total) {
+        if (!active() || !total.covers(units) || total.equals(units)) {
+            throw new IllegalStateException("augmentation cannot change this lease");
+        }
+        return new Lease(term, ticketId, tenant, total, beganAt, expiresAt, -1, End.ACTIVE);
+    }
+
     public Lease end(long now, End reason) {
         boolean validTime = reason == End.EXPIRED ? now >= expiresAt : now < expiresAt;
         if (!active() || reason == End.ACTIVE || !validTime) {

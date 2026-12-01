@@ -1,6 +1,7 @@
 package permitmill.grant;
 
 import permitmill.inventory.Ledger;
+import permitmill.inventory.Units;
 import permitmill.journal.Batch;
 import permitmill.journal.Event;
 import permitmill.lease.Lease;
@@ -80,12 +81,25 @@ final class AuthorityState {
                 var lease = leases.revoke(revoke.term(), revoke.key(), revoke.reason(), time);
                 ledger.release(queue.require(lease.ticketId()).reservation());
             }
+            case Event.Augment augment -> applyAugment(time, operation, augment);
             case Event.StartWork start -> {
                 require(operation == Batch.Operation.START_WORK, "start operation mismatch");
                 attempts.start(start.attempt(), leases.require(start.term()), start.payload(), time);
             }
             case Event.FinishWork finish -> finish(time, operation, finish);
         }
+    }
+
+    private void applyAugment(long time, Batch.Operation operation, Event.Augment event) {
+        require(operation == Batch.Operation.AUGMENT, "augmentation operation mismatch");
+        Lease lease = leases.require(event.term());
+        require(lease.usableAt(time), "augmentation outside an active term");
+        require(lease.units().plus(event.addition()).equals(event.total()),
+            "augmentation total does not match addition");
+        var ticket = queue.require(lease.ticketId());
+        ledger.augment(ticket.reservation(), event.addition());
+        queue.grow(ticket.id(), event.total());
+        leases.augment(event.term(), event.key(), event.addition(), time);
     }
 
     private void end(long time, Batch.Operation operation, Event.EndLease event) {
@@ -139,6 +153,11 @@ final class AuthorityState {
                 var receipt = leases.revocation(lease.term());
                 require(receipt != null && receipt.effectiveAt() == lease.endedAt(), "revocation receipt is missing");
             }
+        }
+        for (var augmentation : leases.augmentations()) {
+            var lease = leases.require(augmentation.term());
+            require(lease.units().covers(augmentation.total()) && augmentation.total().covers(augmentation.addition()),
+                "augmentation receipt exceeds its term total");
         }
         for (var ticket : queue.all().values()) {
             require((ticket.stage() == Ticket.Stage.OFFERED) == (offers.get(ticket.id()) != null)

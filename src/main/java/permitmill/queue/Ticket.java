@@ -73,4 +73,9 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
     public Ledger.Reservation reservation() {
         return new Ledger.Reservation(id, tenant, requested);
     }
+
+    /** A claimed ticket may carry a larger reserved vector after a durable augmentation. */
+    public Ticket withRequested(Units total) {
+        return new Ticket(id, tenant, key, total, priority, duration, enqueuedAt, stage);
+    }
 }

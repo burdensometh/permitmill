@@ -162,6 +162,10 @@ class Running:
         return self.request(role, "/v1/requests",
                             {"key": key, "units": units, "duration": duration, "priority": priority})
 
+    def submit_slots(self, role, key, slots, duration=100, priority=0):
+        return self.request(role, "/v1/requests",
+                            {"key": key, "slots": slots, "duration": duration, "priority": priority})
+
     def view(self, role, request):
         return self.request(role, f"/v1/requests/{request}")
 

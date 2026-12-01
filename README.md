@@ -29,7 +29,7 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | Method | Route | Form | Result |
 | --- | --- | --- | --- |
 | GET | `/health` | | Readiness and journal version |
-| POST | `/v1/requests` | `key`, `units`, `duration`, optional `priority` | Request and any current offer |
+| POST | `/v1/requests` | `key`, `slots` (or `units`), `duration`, optional `priority` | Request and any current offer |
 | GET | `/v1/requests/{id}` | | Current request, offer, lease and attempt |
 | POST | `/v1/requests/{id}/claim` | | Issued term, or the same term on retry |
 | GET | `/v1/leases/{term}` | | Lease and terminal outcome |
@@ -43,7 +43,7 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | POST | `/v1/admin/revoke` | `term`, `key`, `reason` | Durable administrator revocation receipt |
 | GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases and attempts |
 
-A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
+A plain vector such as `cpu=2,io=1` is one slot with one candidate. A request may instead list several slots separated by `;`, each holding candidate vectors separated by `|`, for example `cpu=2|io=2;cpu=1`. Every slot is filled by exactly one of its candidates, and the scheduler picks the first complete combination (slot order, then candidate order) whose summed vector fits stock and tenant quotas; that summed vector is the request's actual deduction. A high-priority ticket participates only when a complete combination exists, so an unsatisfiable one is passed over and later eligible tickets may be offered. An offer records its chosen combination and holds that exact summed vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
 

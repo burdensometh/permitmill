@@ -1,6 +1,8 @@
 package permitmill.grant;
 
 import permitmill.inventory.Ledger;
+import permitmill.inventory.Units;
+import permitmill.queue.Allocator;
 import permitmill.queue.Ticket;
 import permitmill.queue.WaitingRoom;
 
@@ -53,9 +55,14 @@ final class OfferTable {
         if (!ticket.equals(first)) {
             throw new IllegalStateException("offer violates eligible queue order");
         }
-        ledger.reserve(ticket.reservation());
+        var chosen = offer.chosen();
+        Allocator.Allocation expected = Allocator.choose(ledger, ticket.tenant(), ticket.slots());
+        if (expected == null || !expected.chosen().equals(chosen)) {
+            throw new IllegalStateException("offer does not match the feasible combination for its stock");
+        }
+        ledger.reserve(reservation(ticket, chosen));
         byTicket.put(ticket.id(), offer);
-        queue.transition(ticket.id(), Ticket.Stage.OFFERED);
+        queue.transition(ticket.id(), Ticket.Stage.OFFERED, chosen);
     }
 
     void expire(long ticket, long now, WaitingRoom queue, Ledger ledger) {
@@ -63,7 +70,7 @@ final class OfferTable {
         if (offer == null || !offer.expiredAt(now)) {
             throw new IllegalStateException("cannot remove live or missing offer");
         }
-        ledger.release(queue.require(ticket).reservation());
+        ledger.release(reservation(queue.require(ticket), offer.chosen()));
         queue.transition(ticket, Ticket.Stage.OFFER_EXPIRED);
         byTicket.remove(ticket);
     }
@@ -74,9 +81,16 @@ final class OfferTable {
         if (offer == null || offer.expiredAt(now)) {
             throw new IllegalStateException("cannot claim missing or expired offer");
         }
-        ledger.requireReservation(ticket.reservation());
+        if (!ticket.chosen().equals(offer.chosen())) {
+            throw new IllegalStateException("offer and ticket allocation disagree");
+        }
+        ledger.requireReservation(reservation(ticket, offer.chosen()));
         byTicket.remove(ticket.id());
         queue.transition(ticket.id(), Ticket.Stage.CLAIMED);
         return ticket;
+    }
+
+    static Ledger.Reservation reservation(Ticket ticket, List<Units> chosen) {
+        return new Ledger.Reservation(ticket.id(), ticket.tenant(), Allocator.total(chosen));
     }
 }

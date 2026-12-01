@@ -1,6 +1,7 @@
 package permitmill.queue;
 
 import permitmill.inventory.Ledger;
+import permitmill.inventory.Units;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -65,6 +66,10 @@ public final class WaitingRoom {
         tickets.put(id, require(id).changeStage(stage));
     }
 
+    public void transition(long id, Ticket.Stage stage, List<Units> chosen) {
+        tickets.put(id, require(id).changeStage(stage, chosen));
+    }
+
     public List<Ticket> waiting() {
         var result = new ArrayList<Ticket>();
         for (Ticket ticket : tickets.values()) {
@@ -76,12 +81,13 @@ public final class WaitingRoom {
         return List.copyOf(result);
     }
 
+    /** First waiting ticket, in order, that has at least one complete feasible combination. */
     public Ticket nextEligible(Ledger ledger) {
         return waiting().stream().filter(ticket -> eligible(ledger, ticket)).findFirst().orElse(null);
     }
 
     public static boolean eligible(Ledger ledger, Ticket ticket) {
-        return ledger.canReserve(ticket.tenant(), ticket.requested());
+        return Allocator.feasible(ledger, ticket.tenant(), ticket.slots());
     }
 
     public Map<Long, Ticket> all() {

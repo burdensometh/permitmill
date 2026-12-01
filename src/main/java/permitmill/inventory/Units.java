@@ -59,6 +59,45 @@ public record Units(Map<String, Long> amounts) {
         return true;
     }
 
+    /** True when every quantity in this vector is no larger than the matching quantity in the other. */
+    public boolean atMost(Units other) {
+        for (var entry : amounts.entrySet()) {
+            if (entry.getValue() > other.get(entry.getKey())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public Units plus(Units other) {
+        var result = new TreeMap<>(amounts);
+        for (var entry : other.amounts.entrySet()) {
+            long sum = Math.addExact(result.getOrDefault(entry.getKey(), 0L), entry.getValue());
+            if (sum > MAX_QUANTITY) {
+                throw new IllegalArgumentException("quantity out of range for " + entry.getKey());
+            }
+            result.put(entry.getKey(), sum);
+        }
+        return new Units(result);
+    }
+
+    /** Requires this vector to cover every quantity in the other vector. */
+    public Units minus(Units other) {
+        var result = new TreeMap<>(amounts);
+        for (var entry : other.amounts.entrySet()) {
+            long difference = result.getOrDefault(entry.getKey(), 0L) - entry.getValue();
+            if (difference < 0) {
+                throw new IllegalArgumentException("vector subtraction underflow");
+            }
+            if (difference == 0) {
+                result.remove(entry.getKey());
+            } else {
+                result.put(entry.getKey(), difference);
+            }
+        }
+        return new Units(result);
+    }
+
     public static Units parse(String text) {
         if (text.isEmpty()) {
             return EMPTY;

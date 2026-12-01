@@ -6,6 +6,7 @@ import permitmill.grant.ApiFailure;
 import permitmill.grant.Authority;
 import permitmill.inventory.Units;
 import permitmill.lease.FixtureClock;
+import permitmill.queue.Slot;
 import permitmill.queue.Ticket;
 import permitmill.worker.Supervisor;
 
@@ -26,7 +27,7 @@ import static permitmill.grant.http.Json.object;
 public final class HttpGateway implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(HttpGateway.class.getName());
     private static final Pattern SAFE_PATH = Pattern.compile("/[a-z0-9/-]{1,127}");
-    private static final Set<String> SUBMIT = Set.of("key", "units", "priority", "duration");
+    private static final Set<String> SUBMIT = Set.of("key", "units", "slots", "priority", "duration");
     private static final Set<String> RENEW = Set.of("key", "extension");
     private static final Set<String> RELEASE = Set.of("key");
     private static final Set<String> START = Set.of("payload");
@@ -135,8 +136,8 @@ public final class HttpGateway implements AutoCloseable {
             Form form = Form.read(exchange, SUBMIT);
             int priority = form.optionalInt("priority", 0, Ticket.LOWEST_PRIORITY, Ticket.HIGHEST_PRIORITY);
             long duration = form.number("duration", Ticket.MIN_DURATION, Ticket.MAX_DURATION);
-            return ok(Representation.request(authority.submit(tenant, form.required("key"),
-                Units.parse(form.required("units")), priority, duration)));
+            return ok(Representation.request(authority.submit(tenant, form.required("key"), slots(form),
+                priority, duration)));
         }
         long id = id(path);
         if (path.length == 4) {
@@ -151,6 +152,22 @@ public final class HttpGateway implements AutoCloseable {
             return ok(Representation.request(authority.claim(tenant, id)));
         }
         throw notFound();
+    }
+
+    /**
+     * Accepts either {@code units=...} for a plain vector or {@code slots=candidate|candidate;...}
+     * with one candidate group per semicolon-separated slot. Supplying both is rejected.
+     */
+    private static List<Slot> slots(Form form) {
+        String slots = form.optional("slots");
+        String units = form.optional("units");
+        if (slots != null && units != null) {
+            throw new IllegalArgumentException("provide either units or slots, not both");
+        }
+        if (slots != null) {
+            return Slot.parseAll(slots);
+        }
+        return List.of(Slot.plain(Units.parse(form.required("units"))));
     }
 
     private Response leases(HttpExchange exchange, String[] path, String tenant) throws IOException {

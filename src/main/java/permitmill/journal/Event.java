@@ -16,6 +16,7 @@ public sealed interface Event permits Event.Capacity, Event.Submit, Event.Reserv
     record Submit(Ticket ticket) implements Event {
     }
 
+    /** Reserves a chosen combination: the offer plus the vector actually deducted right now. */
     record Reserve(Offer offer) implements Event {
     }
 

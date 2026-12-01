@@ -3,6 +3,7 @@ package permitmill.journal;
 import permitmill.grant.Offer;
 import permitmill.inventory.Units;
 import permitmill.lease.Lease;
+import permitmill.queue.Slot;
 import permitmill.queue.Ticket;
 import permitmill.worker.Attempt;
 
@@ -15,6 +16,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -80,7 +82,7 @@ final class CodecV1 {
                 out.writeLong(ticket.id());
                 text(out, ticket.tenant());
                 text(out, ticket.key());
-                vector(out, ticket.requested());
+                slots(out, ticket.slots());
                 out.writeInt(ticket.priority());
                 out.writeLong(ticket.duration());
                 out.writeLong(ticket.enqueuedAt());
@@ -91,6 +93,7 @@ final class CodecV1 {
                 out.writeLong(offer.ticketId());
                 out.writeLong(offer.offeredAt());
                 out.writeLong(offer.expiresAt());
+                chosen(out, offer.chosen());
             }
             case Event.Claim claim -> {
                 out.writeByte(4);
@@ -139,9 +142,9 @@ final class CodecV1 {
     private static Event readEvent(DataInputStream input) throws IOException {
         return switch (input.readUnsignedByte()) {
             case 1 -> new Event.Capacity(text(input), input.readLong());
-            case 2 -> new Event.Submit(new Ticket(input.readLong(), text(input), text(input),
-                vector(input), input.readInt(), input.readLong(), input.readLong(), Ticket.Stage.WAITING));
-            case 3 -> new Event.Reserve(new Offer(input.readLong(), input.readLong(), input.readLong()));
+            case 2 -> new Event.Submit(Ticket.waiting(input.readLong(), text(input), text(input), slots(input),
+                input.readInt(), input.readLong(), input.readLong()));
+            case 3 -> new Event.Reserve(new Offer(input.readLong(), input.readLong(), input.readLong(), chosen(input)));
             case 4 -> new Event.Claim(input.readLong(), input.readLong(), input.readLong());
             case 5 -> new Event.DropOffer(input.readLong());
             case 6 -> new Event.Renew(input.readLong(), text(input), input.readLong(), input.readLong());
@@ -198,6 +201,55 @@ final class CodecV1 {
             previous = name;
         }
         return new Units(amounts);
+    }
+
+    private static void slots(DataOutputStream output, List<Slot> slots) throws IOException {
+        output.writeByte(slots.size());
+        for (Slot slot : slots) {
+            output.writeByte(slot.candidates().size());
+            for (Units candidate : slot.candidates()) {
+                vector(output, candidate);
+            }
+        }
+    }
+
+    private static List<Slot> slots(DataInputStream input) throws IOException {
+        int count = input.readUnsignedByte();
+        if (count < 1 || count > Slot.MAX_SLOTS) {
+            throw new IOException("invalid slot count");
+        }
+        var slots = new ArrayList<Slot>(count);
+        for (int i = 0; i < count; i++) {
+            int candidates = input.readUnsignedByte();
+            if (candidates < 1 || candidates > Slot.MAX_CANDIDATES_PER_SLOT) {
+                throw new IOException("invalid slot candidate count");
+            }
+            var choices = new ArrayList<Units>(candidates);
+            for (int j = 0; j < candidates; j++) {
+                choices.add(vector(input));
+            }
+            slots.add(new Slot(choices));
+        }
+        return Slot.validated(slots);
+    }
+
+    private static void chosen(DataOutputStream output, List<Units> chosen) throws IOException {
+        output.writeByte(chosen.size());
+        for (Units units : chosen) {
+            vector(output, units);
+        }
+    }
+
+    private static List<Units> chosen(DataInputStream input) throws IOException {
+        int count = input.readUnsignedByte();
+        if (count < 1 || count > Slot.MAX_SLOTS) {
+            throw new IOException("invalid chosen count");
+        }
+        var chosen = new ArrayList<Units>(count);
+        for (int i = 0; i < count; i++) {
+            chosen.add(vector(input));
+        }
+        return chosen;
     }
 
     private static int operationCode(Batch.Operation value) {

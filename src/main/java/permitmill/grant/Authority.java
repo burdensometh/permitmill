@@ -10,6 +10,8 @@ import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
 import permitmill.lease.Receipt;
 import permitmill.lease.Revocation;
+import permitmill.queue.Allocator;
+import permitmill.queue.Slot;
 import permitmill.queue.Ticket;
 import permitmill.queue.WaitingRoom;
 import permitmill.worker.Attempt;
@@ -34,9 +36,10 @@ public final class Authority implements AutoCloseable {
     public record RequestView(Ticket ticket, Offer offer, Lease lease, Attempt attempt) {
     }
 
-    public record OccupancyProof(Lease lease, Units held, Attempt attempt, long effectiveAt, long journalSequence) {
+    public record OccupancyProof(Lease lease, List<Slot> slots, List<Units> chosen, Units held, Attempt attempt,
+                                 long effectiveAt, long journalSequence) {
         private OccupancyProof atSequence(long sequence) {
-            return new OccupancyProof(lease, held, attempt, effectiveAt, sequence);
+            return new OccupancyProof(lease, slots, chosen, held, attempt, effectiveAt, sequence);
         }
     }
 
@@ -94,11 +97,17 @@ public final class Authority implements AutoCloseable {
 
     public synchronized RequestView submit(String tenant, String key, Units requested, int priority, long duration)
             throws IOException {
+        return submit(tenant, key, List.of(Slot.plain(requested)), priority, duration);
+    }
+
+    public synchronized RequestView submit(String tenant, String key, List<Slot> slots, int priority, long duration)
+            throws IOException {
         var identity = new Ticket.RequestKey(tenant, key);
+        Slot.validated(slots);
         return transact(Operation.SUBMIT, tx -> {
             Ticket existing = tx.state.queue.get(identity);
             if (existing != null) {
-                if (!existing.matches(requested, priority, duration)) {
+                if (!existing.matches(slots, priority, duration)) {
                     throw ApiFailure.conflict("request key was already used with different parameters");
                 }
                 return tx.view(existing.id());
@@ -106,9 +115,13 @@ public final class Authority implements AutoCloseable {
             if (tx.state.queue.all().size() >= MAX_TICKETS) {
                 throw ApiFailure.limit("ticket history limit reached");
             }
-            tx.state.ledger.requireKnown(requested);
+            for (Slot slot : slots) {
+                for (Units candidate : slot.candidates()) {
+                    tx.state.ledger.requireKnown(candidate);
+                }
+            }
             long id = tx.state.queue.nextId();
-            tx.add(new Event.Submit(new Ticket(id, tenant, key, requested, priority, duration, tx.time, Ticket.Stage.WAITING)));
+            tx.add(new Event.Submit(Ticket.waiting(id, tenant, key, slots, priority, duration, tx.time)));
             tx.schedule();
             return tx.view(id);
         });
@@ -237,7 +250,8 @@ public final class Authority implements AutoCloseable {
             Lease lease = tx.ownedLease(tenant, term);
             Ticket ticket = tx.state.queue.require(lease.ticketId());
             Units held = tx.state.ledger.proof(ticket.reservation(), lease.usableAt(tx.time));
-            return new OccupancyProof(lease, held, tx.state.attempts.forTerm(term), tx.time, 0);
+            return new OccupancyProof(lease, ticket.slots(), ticket.chosen(), held,
+                tx.state.attempts.forTerm(term), tx.time, 0);
         }).atSequence(journal.metadata().seq());
     }
 
@@ -415,10 +429,12 @@ public final class Authority implements AutoCloseable {
 
         void schedule() {
             // Evaluate candidates against the diminishing quantity, following priority then ticket ID.
+            // A ticket with no complete feasible combination is skipped so later tickets may proceed.
             for (Ticket ticket : state.queue.waiting()) {
-                if (WaitingRoom.eligible(state.ledger, ticket)) {
+                var allocation = Allocator.choose(state.ledger, ticket.tenant(), ticket.slots());
+                if (allocation != null) {
                     long deadline = Math.addExact(time, offerWindow);
-                    add(new Event.Reserve(new Offer(ticket.id(), time, deadline)));
+                    add(new Event.Reserve(new Offer(ticket.id(), time, deadline, allocation.chosen())));
                 }
             }
         }

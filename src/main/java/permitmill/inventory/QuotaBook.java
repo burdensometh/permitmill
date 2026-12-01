@@ -50,10 +50,19 @@ final class QuotaBook {
         return limits.getOrDefault(key, UNLIMITED);
     }
 
+    /** Null when the tenant has no explicit limit for this resource. */
+    Long limit(String tenant, String resource) {
+        return limits.get(new Key(tenant, resource));
+    }
+
     boolean permits(String tenant, String resource, long quantity) {
         var key = new Key(tenant, resource);
         Long cap = limits.get(key);
         return cap == null || quantity <= cap - allocated.getOrDefault(key, 0L);
+    }
+
+    long allocated(String tenant, String resource) {
+        return allocated.getOrDefault(new Key(tenant, resource), 0L);
     }
 
     void add(Ledger.Reservation reservation) {

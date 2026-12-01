@@ -62,6 +62,27 @@ def scenarios(jar, directory):
             proof = service.request("beta", f"/v1/leases/{to_revoke['term']}/proof")
             assert proof["heldUnits"] == {} and proof["lease"]["outcome"] == "REVOKED"
             assert service.action("beta", attempt["id"])["outcome"] == "FENCED"
+            service.capacity("cpu", 4)
+            slots = service.request("alpha", "/v1/requests",
+                                    {"key": "slotted", "slots": "cpu=1|io=1;cpu=1", "duration": 100})
+            assert slots["stage"] == "OFFERED"
+            assert slots["slots"] == [[{"cpu": 1}, {"io": 1}], [{"cpu": 1}]]
+            assert slots["chosen"] == [{"cpu": 1}, {"cpu": 1}]
+            assert slots["requested"] == {"cpu": 2}
+            assert slots["offer"]["units"] == {"cpu": 2}
+            slotted_lease = service.claim("alpha", slots["id"])
+            assert slotted_lease["units"] == {"cpu": 2}
+            slotted_proof = service.request("alpha", f"/v1/leases/{slotted_lease['term']}/proof")
+            assert slotted_proof["slots"] == [[{"cpu": 1}, {"io": 1}], [{"cpu": 1}]]
+            assert slotted_proof["deducted"] == {"cpu": 2}
+            assert slotted_proof["heldUnits"] == {"cpu": 2}
+            assert service.release("alpha", slotted_lease["term"], "slot-done")["outcome"] == "RELEASED"
+            settled = service.request("alpha", f"/v1/leases/{slotted_lease['term']}/proof")
+            assert settled["slots"] == [[{"cpu": 1}, {"io": 1}], [{"cpu": 1}]]
+            assert settled["deducted"] == {"cpu": 2} and settled["heldUnits"] == {}
+            assert service.request("alpha", "/v1/requests",
+                                   {"key": "both", "units": "cpu=1", "slots": "cpu=1", "duration": 10},
+                                   expected=400)["error"] == "invalid_input"
         assert fixture.verify("http-replay")["attempts"][-1]["outcome"] == "FENCED"
         with fixture.open("http-reopen", clock=600) as service:
             assert service.request("admin", "/v1/admin/revoke", revocation) == revoked

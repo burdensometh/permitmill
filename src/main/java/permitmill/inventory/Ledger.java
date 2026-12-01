@@ -83,14 +83,32 @@ public final class Ledger {
     }
 
     public boolean canReserve(String tenant, Units units) {
-        for (var requested : units.amounts().entrySet()) {
-            var resource = info(requested.getKey());
-            if (resource == null || requested.getValue() > resource.available()
-                    || !quotas.permits(tenant, requested.getKey(), requested.getValue())) {
-                return false;
+        return units.atMost(allowance(tenant));
+    }
+
+    /**
+     * Per-resource headroom left for one tenant: the smaller of free stock and remaining quota.
+     * Resources with no positive headroom are absent. Quota limits are checked on the combined
+     * vector, so a multi-slot request cannot overspend a tenant ceiling by summing candidates.
+     */
+    public Units allowance(String tenant) {
+        var headroom = new TreeMap<String, Long>();
+        capacity.forEach((name, limit) -> {
+            long free = limit - occupied.getOrDefault(name, 0L);
+            if (free <= 0) {
+                return;
             }
-        }
-        return true;
+            Long quota = quotas.limit(tenant, name);
+            if (quota != null) {
+                long remaining = quota - quotas.allocated(tenant, name);
+                if (remaining <= 0) {
+                    return;
+                }
+                free = Math.min(free, remaining);
+            }
+            headroom.put(name, free);
+        });
+        return new Units(headroom);
     }
 
     public void reserve(Reservation reservation) {

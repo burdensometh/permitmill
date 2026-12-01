@@ -1,10 +1,12 @@
 package permitmill.grant;
 
 import permitmill.inventory.Ledger;
+import permitmill.inventory.Units;
 import permitmill.journal.Batch;
 import permitmill.journal.Event;
 import permitmill.lease.Lease;
 import permitmill.lease.LeaseTable;
+import permitmill.queue.Slot;
 import permitmill.queue.Ticket;
 import permitmill.queue.WaitingRoom;
 import permitmill.worker.ActionTable;
@@ -60,7 +62,12 @@ final class AuthorityState {
             case Event.Submit submitted -> {
                 var ticket = submitted.ticket();
                 require(operation == Batch.Operation.SUBMIT && ticket.enqueuedAt() == time, "submission metadata mismatch");
-                ledger.requireKnown(ticket.requested());
+                require(ticket.stage() == Ticket.Stage.WAITING, "submitted ticket must be waiting");
+                for (Slot slot : ticket.slots()) {
+                    for (Units candidate : slot.candidates()) {
+                        ledger.requireKnown(candidate);
+                    }
+                }
                 queue.submit(ticket);
             }
             case Event.Reserve reserved -> offers.reserve(reserved.offer(), time, queue, ledger);
@@ -123,6 +130,7 @@ final class AuthorityState {
         for (var offer : offers.current()) {
             Ticket ticket = queue.require(offer.ticketId());
             require(ticket.stage() == Ticket.Stage.OFFERED && !offer.expiredAt(time), "offer/ticket or timing mismatch");
+            require(ticket.chosen().equals(offer.chosen()), "offer and ticket allocation disagree");
             reservations.put(ticket.id(), ticket.reservation());
         }
         var claimed = new LinkedHashMap<Long, Lease>();
@@ -131,6 +139,7 @@ final class AuthorityState {
             require(ticket.stage() == Ticket.Stage.CLAIMED && lease.tenant().equals(ticket.tenant())
                 && lease.units().equals(ticket.requested()) && claimed.putIfAbsent(ticket.id(), lease) == null,
                 "lease/ticket mismatch");
+            requireSlots(ticket, lease.units());
             if (lease.active()) {
                 require(lease.usableAt(time), "expired lease remains active");
                 reservations.put(ticket.id(), ticket.reservation());
@@ -157,6 +166,15 @@ final class AuthorityState {
                 require(lease.end() == expected && lease.endedAt() == attempt.endedAt(), "settlement is incomplete");
             }
         }
+    }
+
+    private static void requireSlots(Ticket ticket, Units total) {
+        require(ticket.chosen().size() == ticket.slots().size(), "ticket allocation does not fill every slot");
+        for (int i = 0; i < ticket.slots().size(); i++) {
+            require(ticket.slots().get(i).candidates().contains(ticket.chosen().get(i)),
+                "ticket allocation is not a slot candidate");
+        }
+        require(total.equals(ticket.requested()), "settled vector differs from the chosen allocation");
     }
 
     private static void require(boolean condition, String message) {

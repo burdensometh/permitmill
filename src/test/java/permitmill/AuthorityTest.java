@@ -6,6 +6,7 @@ import permitmill.inventory.Units;
 import permitmill.journal.FaultControl;
 import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
+import permitmill.queue.Slot;
 import permitmill.queue.Ticket;
 import permitmill.worker.Attempt;
 
@@ -40,6 +41,15 @@ public final class AuthorityTest {
         run("active work interrupted by reopen", AuthorityTest::interrupted);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
         run("bad complete frame rejected without modifying bytes", AuthorityTest::corruptJournal);
+        run("slot candidates fill each slot exactly once", AuthorityTest::slotPick);
+        run("slot choices backtrack so later slots are not boxed out", AuthorityTest::slotBacktrack);
+        run("multi-slot offers deduct the summed chosen vector", AuthorityTest::slotSum);
+        run("infeasible high-priority ticket is skipped for a lower one", AuthorityTest::slotBypass);
+        run("proof exposes original slots and the chosen vector", AuthorityTest::slotProof);
+        run("chosen combination survives reopen and release", AuthorityTest::slotReopen);
+        run("slot request validates shape and duplicates", AuthorityTest::slotValidation);
+        run("bypassed slot ticket is offered once stock grows", AuthorityTest::slotBypassThenGrow);
+        run("tenant quota counts the summed multi-slot vector", AuthorityTest::slotQuota);
         System.out.printf("Passed %d authority tests%n", count);
     }
 
@@ -260,6 +270,150 @@ public final class AuthorityTest {
         }
     }
 
+    private static void slotPick(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(0))) {
+            authority.capacity("cpu", 4);
+            authority.capacity("io", 4);
+            authority.capacity("gpu", 4);
+            // First slot has two candidates; the first feasible is chosen (cpu before gpu).
+            var view = authority.submit("a", "dual", slots("cpu=2|gpu=2;io=1"), 0, 100);
+            equal(Ticket.Stage.OFFERED, view.ticket().stage());
+            equal("cpu=2,io=1", view.ticket().requested().toString());
+            equal(2, view.ticket().chosen().size());
+            equal(Units.parse("cpu=2"), view.ticket().chosen().get(0));
+            equal(Units.parse("io=1"), view.ticket().chosen().get(1));
+            equal(2L, authority.audit().inventory().get("cpu").occupied());
+            equal(1L, authority.audit().inventory().get("io").occupied());
+            equal(0L, authority.audit().inventory().get("gpu").occupied());
+        }
+    }
+
+    private static void slotBacktrack(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(0))) {
+            authority.capacity("cpu", 2);
+            // Greedy would take cpu=2 first and leave nothing for the second slot's cpu=1,
+            // so the search must fall back to cpu=1 and then fill the second slot.
+            var view = authority.submit("a", "back", slots("cpu=2|cpu=1;cpu=1"), 0, 100);
+            equal(Ticket.Stage.OFFERED, view.ticket().stage());
+            equal(Units.parse("cpu=1"), view.ticket().chosen().get(0));
+            equal(Units.parse("cpu=1"), view.ticket().chosen().get(1));
+            equal("cpu=2", view.ticket().requested().toString());
+            equal(2L, authority.audit().inventory().get("cpu").occupied());
+        }
+    }
+
+    private static void slotSum(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(0))) {
+            authority.capacity("cpu", 3);
+            authority.capacity("io", 3);
+            // Two slots both pick cpu; the ledger must charge cpu twice.
+            var view = authority.submit("a", "sum", slots("cpu=1;cpu=1|io=1"), 0, 100);
+            equal(Ticket.Stage.OFFERED, view.ticket().stage());
+            equal("cpu=2", view.ticket().requested().toString());
+            equal(2L, authority.audit().inventory().get("cpu").occupied());
+            var lease = authority.claim("a", view.ticket().id()).lease();
+            equal(Units.parse("cpu=2"), lease.units());
+            authority.release("a", lease.term(), "done");
+            equal(0L, authority.audit().inventory().get("cpu").occupied());
+            equal(0L, authority.audit().inventory().get("io").occupied());
+        }
+    }
+
+    private static void slotBypass(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(0))) {
+            authority.capacity("cpu", 1);
+            authority.capacity("gpu", 0);
+            authority.capacity("io", 0);
+            // High priority wants cpu or gpu plus an io slot it can never fill; skip it.
+            authority.submit("a", "high", slots("cpu=1|gpu=1;io=1"), 90, 100);
+            var low = authority.submit("b", "low", slots("cpu=1"), 0, 100);
+            equal(Ticket.Stage.OFFERED, low.ticket().stage());
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+            equal(List.of(1L), authority.audit().waiting());
+            equal(List.of(2L), authority.audit().offers().stream().map(o -> o.ticketId()).toList());
+        }
+    }
+
+    private static void slotProof(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(0))) {
+            authority.capacity("cpu", 2);
+            authority.capacity("io", 1);
+            var view = authority.submit("a", "proof", slots("cpu=2|cpu=1;io=1"), 0, 100);
+            var lease = authority.claim("a", view.ticket().id()).lease();
+            var proof = authority.proof("a", lease.term());
+            equal(2, proof.slots().size());
+            equal(List.of(Units.parse("cpu=2"), Units.parse("cpu=1")), proof.slots().get(0).candidates());
+            equal(List.of(Units.parse("io=1")), proof.slots().get(1).candidates());
+            equal(List.of(Units.parse("cpu=2"), Units.parse("io=1")), proof.chosen());
+            equal(Units.parse("cpu=2,io=1"), proof.held());
+        }
+    }
+
+    private static void slotReopen(Path file) throws Exception {
+        var clock = new FixtureClock(0);
+        List<Units> chosen;
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 2);
+            var view = authority.submit("a", "reopen", slots("cpu=2|cpu=1;cpu=1"), 0, 100);
+            chosen = view.ticket().chosen();
+            equal(List.of(Units.parse("cpu=1"), Units.parse("cpu=1")), chosen);
+            authority.claim("a", view.ticket().id());
+        }
+        try (var again = open(file, clock)) {
+            var ticket = again.request("a", 1).ticket();
+            equal(chosen, ticket.chosen());
+            equal("cpu=2", ticket.requested().toString());
+            equal(2L, again.audit().inventory().get("cpu").occupied());
+            again.release("a", 1, "end");
+            equal(0L, again.audit().inventory().get("cpu").occupied());
+        }
+        var inspected = Authority.inspect(file);
+        equal(Units.parse("cpu=2"), inspected.leases().getFirst().units());
+        equal(Lease.End.RELEASED, inspected.leases().getFirst().end());
+    }
+
+    private static void slotValidation(Path file) throws Exception {
+        rejects(IllegalArgumentException.class, () -> Slot.parseAll(""));
+        rejects(IllegalArgumentException.class, () -> Slot.parseAll("cpu=1;"));
+        rejects(IllegalArgumentException.class, () -> Slot.parseAll("cpu=1||io=1"));
+        rejects(IllegalArgumentException.class, () -> Slot.parseAll("cpu=1|cpu=1"));
+        equal(List.of(new Slot(List.of(Units.parse("cpu=1"), Units.parse("io=1")))), Slot.parseAll("cpu=1|io=1"));
+        try (var authority = open(file, new FixtureClock(0))) {
+            authority.capacity("cpu", 1);
+            rejects(IllegalArgumentException.class,
+                () -> authority.submit("a", "unknown", slots("cpu=1;missing=1"), 0, 10));
+        }
+    }
+
+    private static void slotBypassThenGrow(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(0))) {
+            authority.capacity("cpu", 1);
+            var high = authority.submit("a", "high", slots("cpu=1;cpu=1"), 90, 100);
+            equal(Ticket.Stage.WAITING, high.ticket().stage());
+            var low = authority.submit("b", "low", slots("cpu=2"), 0, 100);
+            equal(Ticket.Stage.WAITING, low.ticket().stage());
+            // Two units now fit the high ticket alone; it must win over the lower-priority one.
+            authority.capacity("cpu", 3);
+            equal(Ticket.Stage.OFFERED, authority.request("a", high.ticket().id()).ticket().stage());
+            equal("cpu=2", authority.request("a", high.ticket().id()).ticket().requested().toString());
+            equal(List.of(low.ticket().id()), authority.audit().waiting());
+        }
+    }
+
+    private static void slotQuota(Path file) throws Exception {
+        try (var authority = open(file, new FixtureClock(0))) {
+            authority.capacity("cpu", 5);
+            authority.quota("a", "cpu", 3);
+            // Two slots each want cpu; the combined 4 exceeds the tenant ceiling of 3.
+            var over = authority.submit("a", "over", slots("cpu=2;cpu=2"), 50, 100);
+            equal(Ticket.Stage.WAITING, over.ticket().stage());
+            var fits = authority.submit("a", "fits", slots("cpu=2;cpu=1"), 0, 100);
+            equal(Ticket.Stage.OFFERED, fits.ticket().stage());
+            equal("cpu=3", fits.ticket().requested().toString());
+            equal(3L, authority.audit().quotas().get("a").get("cpu").occupied());
+        }
+    }
+
     private static void journal(Path file) throws Exception {
         var clock = new FixtureClock(0);
         try (var active = open(file, clock)) {
@@ -298,6 +452,10 @@ public final class AuthorityTest {
     private static Authority.RequestView request(Authority authority, String tenant, String key,
                                                  String resources, int priority, long ttl) throws IOException {
         return authority.submit(tenant, key, Units.parse(resources), priority, ttl);
+    }
+
+    private static List<Slot> slots(String text) {
+        return Slot.parseAll(text);
     }
 
     private static void run(String name, Scenario scenario) throws Exception {

@@ -75,6 +75,11 @@ final class Form {
         return value == null ? fallback : (int) parseNumber(value, name, min, max);
     }
 
+    long optionalLong(String name, long fallback, long min, long max) {
+        String value = entries.get(name);
+        return value == null ? fallback : parseNumber(value, name, min, max);
+    }
+
     static long parseNumber(String value, String name, long min, long max) {
         try {
             if (!value.matches("-?(0|[1-9][0-9]{0,18})")) {

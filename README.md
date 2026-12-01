@@ -29,7 +29,7 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | Method | Route | Form | Result |
 | --- | --- | --- | --- |
 | GET | `/health` | | Readiness and journal version |
-| POST | `/v1/requests` | `key`, `units`, `duration`, optional `priority` | Request and any current offer |
+| POST | `/v1/requests` | `key`, `units`, `duration`, optional `priority`, optional `notBefore` | Request and any current offer |
 | GET | `/v1/requests/{id}` | | Current request, offer, lease and attempt |
 | POST | `/v1/requests/{id}/claim` | | Issued term, or the same term on retry |
 | GET | `/v1/leases/{term}` | | Lease and terminal outcome |
@@ -43,7 +43,9 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | POST | `/v1/admin/revoke` | `term`, `key`, `reason` | Durable administrator revocation receipt |
 | GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases and attempts |
 
-A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
+A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket, and also over a ticket whose earliest-grant moment has not arrived, so a feasible later ticket is never blocked by a closed time gate. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
+
+`notBefore` is an optional epoch-millisecond earliest grant moment (default `0`, meaning immediately eligible). A gated ticket keeps its original priority and tie ticket number; it is simply skipped while `now < notBefore` and still has to satisfy stock and quota when its gate is open. Every transaction re-evaluates the waiting queue, so a ticket whose gate opens is scheduled on the next transaction even when no capacity, quota or offer state changed. Tickets recovered from a journal written before time gates existed have `notBefore = 0` and are treated as already eligible. The request representation echoes `notBefore`; retrying a request key with a different gate is a conflict, while identical arguments replay the original ticket.
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
 

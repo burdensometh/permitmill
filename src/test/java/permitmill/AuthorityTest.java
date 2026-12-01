@@ -40,6 +40,11 @@ public final class AuthorityTest {
         run("active work interrupted by reopen", AuthorityTest::interrupted);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
         run("bad complete frame rejected without modifying bytes", AuthorityTest::corruptJournal);
+        run("earliest grant gate blocks until the moment arrives", AuthorityTest::timeGate);
+        run("closed high priority gate lets feasible small tickets pass", AuthorityTest::gateBypass);
+        run("gate opens without an inventory change", AuthorityTest::gateWithoutInventoryChange);
+        run("gates and queue order survive reopen and idempotent retry", AuthorityTest::gateReopen);
+        run("past and equal-time gates are immediately eligible", AuthorityTest::gateEdge);
         System.out.printf("Passed %d authority tests%n", count);
     }
 
@@ -295,9 +300,165 @@ public final class AuthorityTest {
         return Authority.open(file, clock, 20, FaultControl.disabled());
     }
 
+    private static void gateEdge(Path file) throws Exception {
+        var clock = new FixtureClock(500);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 2);
+            var past = schedule(authority, "a", "past", "cpu=1", 0, 100, 100);
+            equal(Ticket.Stage.OFFERED, past.ticket().stage());
+            equal(100L, past.ticket().notBefore());
+            var equalTime = schedule(authority, "b", "equal", "cpu=1", 0, 100, 500);
+            equal(Ticket.Stage.OFFERED, equalTime.ticket().stage());
+            equal(2L, authority.audit().inventory().get("cpu").occupied());
+        }
+        // A positive gate in the past still uses the scheduled event and round-trips through the log.
+        var recovered = Authority.inspect(file);
+        equal(2, recovered.offers().size());
+        equal(2L, recovered.inventory().get("cpu").occupied());
+        equal(List.of(), recovered.waiting());
+    }
+
+    private static void timeGate(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            var gated = schedule(authority, "a", "future", "cpu=1", 0, 100, 250);
+            equal(Ticket.Stage.WAITING, gated.ticket().stage());
+            equal(250L, gated.ticket().notBefore());
+            equal(0L, authority.audit().inventory().get("cpu").occupied());
+            equal(List.of(1L), authority.audit().waiting());
+            // A later tick before the moment changes nothing and needs no stock change.
+            clock.advanceTo(249);
+            equal(Ticket.Stage.WAITING, authority.request("a", 1).ticket().stage());
+            equal(0L, authority.audit().inventory().get("cpu").occupied());
+            // At the exact moment the gate opens; the next transaction schedules the ticket.
+            clock.advanceTo(250);
+            var view = authority.request("a", 1);
+            equal(Ticket.Stage.OFFERED, view.ticket().stage());
+            equal(250L, view.offer().offeredAt());
+            equal(270L, view.offer().expiresAt());
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+            equal(List.of(), authority.audit().waiting());
+        }
+    }
+
+    private static void gateBypass(Path file) throws Exception {
+        var clock = new FixtureClock(10);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            // Higher priority but its gate is closed; feasible lower priority tickets must pass it.
+            var blocked = schedule(authority, "a", "high", "cpu=1", 50, 100, 100);
+            var small = request(authority, "b", "low", "cpu=1", -1, 100);
+            equal(Ticket.Stage.WAITING, blocked.ticket().stage());
+            equal(Ticket.Stage.OFFERED, small.ticket().stage());
+            equal(List.of(1L), authority.audit().waiting());
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+
+            // While the high-priority gate stays closed, an unsatisfiable open-gated ticket and a
+            // feasible same-level ticket queue behind it; neither fits while the slot is held.
+            var big = request(authority, "a", "big", "cpu=2", 60, 100);
+            var peer = request(authority, "b", "peer", "cpu=1", 60, 100);
+            equal(Ticket.Stage.WAITING, big.ticket().stage());
+            equal(Ticket.Stage.WAITING, peer.ticket().stage());
+            equal(List.of(3L, 4L, 1L), authority.audit().waiting());
+
+            // Free the single slot while the gate is still closed. The unsatisfiable big ticket is
+            // bypassed and the closed high-priority gate cannot jump ahead, so the peer gets the offer.
+            clock.advanceTo(25);
+            authority.claim("b", 2);
+            authority.release("b", 1, "first");
+            equal(Ticket.Stage.WAITING, authority.request("a", 1).ticket().stage());
+            equal(Ticket.Stage.WAITING, authority.request("a", 3).ticket().stage());
+            equal(Ticket.Stage.OFFERED, authority.request("b", 4).ticket().stage());
+            equal(2, authority.audit().waiting().size());
+            equal(3L, authority.audit().waiting().getFirst());
+
+            // When the high-priority gate opens it takes newly freed stock before any same-level peer.
+            clock.advanceTo(28);
+            authority.claim("b", 4);
+            authority.release("b", 2, "second");
+            clock.advanceTo(100);
+            equal(Ticket.Stage.OFFERED, authority.request("a", 1).ticket().stage());
+            // The peer already settled its lease, so it never re-enters the waiting queue.
+            equal(Ticket.Stage.CLAIMED, authority.request("b", 4).ticket().stage());
+            // The never-satisfiable big ticket remains waiting at the head of the queue.
+            equal(Ticket.Stage.WAITING, authority.request("a", 3).ticket().stage());
+        }
+    }
+
+    private static void gateWithoutInventoryChange(Path file) throws Exception {
+        var clock = new FixtureClock(0);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            // Nothing else holds stock; the only reason this ticket waits is its closed time gate.
+            var gated = schedule(authority, "a", "gated", "cpu=1", 10, 100, 300);
+            equal(Ticket.Stage.WAITING, gated.ticket().stage());
+            equal(0L, authority.audit().inventory().get("cpu").occupied());
+            equal(List.of(1L), authority.audit().waiting());
+            // Move only the fixture clock: no capacity, quota or offer mutation, yet the next
+            // transaction re-evaluates the queue and grants when the gate opens.
+            authority.advanceFixtureClock(300);
+            var view = authority.request("a", 1);
+            equal(Ticket.Stage.OFFERED, view.ticket().stage());
+            equal(300L, view.offer().offeredAt());
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+            equal(List.of(), authority.audit().waiting());
+        }
+        // Replaying the durable log reaches the same granted state without any stock event.
+        var recovered = Authority.inspect(file);
+        equal(1L, recovered.offers().getFirst().ticketId());
+        equal(List.of(), recovered.waiting());
+    }
+
+    private static void gateReopen(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 1);
+            var gated = schedule(authority, "a", "future", "cpu=1", 5, 100, 400);
+            var plain = request(authority, "a", "plain", "cpu=1", 0, 100);
+            equal(Ticket.Stage.WAITING, gated.ticket().stage());
+            equal(Ticket.Stage.OFFERED, plain.ticket().stage());
+            // Settle the plain request so the single slot frees without relying on offer windows.
+            var term = authority.claim("a", 2).lease().term();
+            authority.release("a", term, "settle");
+            equal(0L, authority.audit().inventory().get("cpu").occupied());
+            // Retrying the same gated request returns the original ticket and keeps its gate.
+            var retry = schedule(authority, "a", "future", "cpu=1", 5, 100, 400);
+            equal(1L, retry.ticket().id());
+            equal(400L, retry.ticket().notBefore());
+            // A retry with a different gate (or none) conflicts rather than creating a second ticket.
+            rejects(ApiFailure.class, () -> schedule(authority, "a", "future", "cpu=1", 5, 100, 401));
+            rejects(ApiFailure.class, () -> request(authority, "a", "future", "cpu=1", 5, 100));
+            equal(Ticket.Stage.WAITING, authority.request("a", 1).ticket().stage());
+        }
+        // Reopen before the gate: the time gate and queue position survive the durable log.
+        try (var before = open(file, clock)) {
+            equal(Ticket.Stage.WAITING, before.request("a", 1).ticket().stage());
+            equal(400L, before.request("a", 1).ticket().notBefore());
+            equal(List.of(1L), before.audit().waiting());
+        }
+        clock.advanceTo(400);
+        try (var after = open(file, clock)) {
+            equal(Ticket.Stage.OFFERED, after.request("a", 1).ticket().stage());
+            equal(400L, after.request("a", 1).ticket().notBefore());
+            equal(List.of(), after.audit().waiting());
+            equal(1L, after.audit().inventory().get("cpu").occupied());
+            // The original request key still resolves to the original ticket after reopening.
+            var retried = schedule(after, "a", "future", "cpu=1", 5, 100, 400);
+            equal(1L, retried.ticket().id());
+            equal(retried.ticket(), after.request("a", 1).ticket());
+        }
+    }
+
     private static Authority.RequestView request(Authority authority, String tenant, String key,
                                                  String resources, int priority, long ttl) throws IOException {
-        return authority.submit(tenant, key, Units.parse(resources), priority, ttl);
+        return authority.submit(tenant, key, Units.parse(resources), priority, ttl, 0L);
+    }
+
+    private static Authority.RequestView schedule(Authority authority, String tenant, String key,
+                                                  String resources, int priority, long ttl,
+                                                  long notBefore) throws IOException {
+        return authority.submit(tenant, key, Units.parse(resources), priority, ttl, notBefore);
     }
 
     private static void run(String name, Scenario scenario) throws Exception {

@@ -57,12 +57,8 @@ final class AuthorityState {
                 require(operation == Batch.Operation.QUOTA, "quota operation mismatch");
                 ledger.quota(quota.tenant(), quota.resource(), quota.limit());
             }
-            case Event.Submit submitted -> {
-                var ticket = submitted.ticket();
-                require(operation == Batch.Operation.SUBMIT && ticket.enqueuedAt() == time, "submission metadata mismatch");
-                ledger.requireKnown(ticket.requested());
-                queue.submit(ticket);
-            }
+            case Event.Submit submitted -> submit(operation, submitted.ticket(), time, false);
+            case Event.SubmitScheduled submitted -> submit(operation, submitted.ticket(), time, true);
             case Event.Reserve reserved -> offers.reserve(reserved.offer(), time, queue, ledger);
             case Event.Claim claim -> {
                 require(operation == Batch.Operation.CLAIM, "claim operation mismatch");
@@ -86,6 +82,13 @@ final class AuthorityState {
             }
             case Event.FinishWork finish -> finish(time, operation, finish);
         }
+    }
+
+    private void submit(Batch.Operation operation, Ticket ticket, long time, boolean scheduled) {
+        require(operation == Batch.Operation.SUBMIT && ticket.enqueuedAt() == time, "submission metadata mismatch");
+        require(scheduled == (ticket.notBefore() > 0), "submission time gate mismatch");
+        ledger.requireKnown(ticket.requested());
+        queue.submit(ticket);
     }
 
     private void end(long time, Batch.Operation operation, Event.EndLease event) {
@@ -145,7 +148,7 @@ final class AuthorityState {
                 && (ticket.stage() == Ticket.Stage.CLAIMED) == claimed.containsKey(ticket.id()), "ticket has no matching offer or lease");
         }
         ledger.verify(reservations);
-        require(queue.nextEligible(ledger) == null, "eligible waiting ticket was never offered");
+        require(queue.nextEligible(ledger, time) == null, "eligible waiting ticket was never offered");
         attempts.verify();
         for (var attempt : attempts.history()) {
             Lease lease = leases.require(attempt.term());

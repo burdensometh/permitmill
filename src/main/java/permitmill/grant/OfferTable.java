@@ -49,7 +49,7 @@ final class OfferTable {
                 || window > Authority.MAX_OFFER_MILLIS || byTicket.containsKey(ticket.id())) {
             throw new IllegalStateException("ineligible offer");
         }
-        Ticket first = queue.nextEligible(ledger);
+        Ticket first = queue.nextEligible(ledger, now);
         if (!ticket.equals(first)) {
             throw new IllegalStateException("offer violates eligible queue order");
         }

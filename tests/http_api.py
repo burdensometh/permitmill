@@ -68,12 +68,61 @@ def scenarios(jar, directory):
     print("PASS HTTP methods, validation, tenant isolation, CLI, real action result, expiry, revocation and audited occupancy")
 
 
+def time_gate(jar, directory):
+    with Fixture(jar, directory) as fixture:
+        with fixture.open("gate", clock=100, offer_ms=500) as service:
+            service.capacity("cpu", 1)
+            # A high-priority ticket whose earliest-grant moment is still in the future.
+            gated = service.request("alpha", "/v1/requests", {
+                "key": "timed", "units": "cpu=1", "duration": 100,
+                "priority": 50, "notBefore": 400,
+            })
+            assert gated["stage"] == "WAITING" and gated["notBefore"] == 400
+            # The closed gate must not block a feasible, lower-priority small ticket.
+            small = service.submit("beta", "small", "cpu=1", priority=-1)
+            assert small["stage"] == "OFFERED"
+            assert service.audit()["waiting"] == [gated["id"]]
+            # Retrying the identical request is idempotent and keeps the original ticket and gate.
+            retry = service.request("alpha", "/v1/requests", {
+                "key": "timed", "units": "cpu=1", "duration": 100,
+                "priority": 50, "notBefore": 400,
+            })
+            assert retry["id"] == gated["id"] and retry["notBefore"] == 400
+            # A different gate on the same key conflicts.
+            service.request("alpha", "/v1/requests", {
+                "key": "timed", "units": "cpu=1", "duration": 100,
+                "priority": 50, "notBefore": 401,
+            }, expected=409)
+            # A malformed gate is rejected at the boundary.
+            service.request("alpha", "/v1/requests", {
+                "key": "bad-gate", "units": "cpu=1", "duration": 100, "notBefore": -1,
+            }, expected=400)
+            # Free the slot, then move only the clock: no stock change, yet the gate opens.
+            lease = service.claim("beta", small["id"])
+            service.release("beta", lease["term"], "free")
+            service.clock(399)
+            assert service.view("alpha", gated["id"])["stage"] == "WAITING"
+            service.clock(400)
+            opened = service.view("alpha", gated["id"])
+            assert opened["stage"] == "OFFERED" and opened["offer"]["offeredAt"] == 400
+            assert service.audit()["inventory"]["cpu"]["occupied"] == 1
+            granted_lease = service.claim("alpha", gated["id"])
+            assert service.view("alpha", gated["id"])["stage"] == "CLAIMED"
+            assert granted_lease["request"] == gated["id"]
+        # Reopening the durable journal preserves the gate-derived grant.
+        with fixture.open("gate-reopen", clock=400) as service:
+            recovered = service.view("alpha", gated["id"])
+            assert recovered["stage"] == "CLAIMED" and recovered["notBefore"] == 400
+    print("PASS earliest-grant time gate over HTTP: bypass, idempotent retry, clock-driven grant, reopen")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--jar", required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="permitmill-http-") as directory:
         scenarios(args.jar, directory)
+        time_gate(args.jar, tempfile.mkdtemp(prefix="permitmill-gate-"))
 
 
 if __name__ == "__main__":

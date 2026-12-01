@@ -76,14 +76,11 @@ final class CodecV1 {
             }
             case Event.Submit submitted -> {
                 out.writeByte(2);
-                Ticket ticket = submitted.ticket();
-                out.writeLong(ticket.id());
-                text(out, ticket.tenant());
-                text(out, ticket.key());
-                vector(out, ticket.requested());
-                out.writeInt(ticket.priority());
-                out.writeLong(ticket.duration());
-                out.writeLong(ticket.enqueuedAt());
+                writeTicket(out, submitted.ticket(), false);
+            }
+            case Event.SubmitScheduled submitted -> {
+                out.writeByte(12);
+                writeTicket(out, submitted.ticket(), true);
             }
             case Event.Reserve reserved -> {
                 out.writeByte(3);
@@ -139,8 +136,8 @@ final class CodecV1 {
     private static Event readEvent(DataInputStream input) throws IOException {
         return switch (input.readUnsignedByte()) {
             case 1 -> new Event.Capacity(text(input), input.readLong());
-            case 2 -> new Event.Submit(new Ticket(input.readLong(), text(input), text(input),
-                vector(input), input.readInt(), input.readLong(), input.readLong(), Ticket.Stage.WAITING));
+            case 2 -> new Event.Submit(readTicket(input, false));
+            case 12 -> new Event.SubmitScheduled(readTicket(input, true));
             case 3 -> new Event.Reserve(new Offer(input.readLong(), input.readLong(), input.readLong()));
             case 4 -> new Event.Claim(input.readLong(), input.readLong(), input.readLong());
             case 5 -> new Event.DropOffer(input.readLong());
@@ -152,6 +149,32 @@ final class CodecV1 {
             case 11 -> new Event.Revoke(input.readLong(), text(input), text(input));
             default -> throw new IOException("unknown event type");
         };
+    }
+
+    private static void writeTicket(DataOutputStream out, Ticket ticket, boolean scheduled) throws IOException {
+        out.writeLong(ticket.id());
+        text(out, ticket.tenant());
+        text(out, ticket.key());
+        vector(out, ticket.requested());
+        out.writeInt(ticket.priority());
+        out.writeLong(ticket.duration());
+        out.writeLong(ticket.enqueuedAt());
+        if (scheduled) {
+            out.writeLong(ticket.notBefore());
+        }
+    }
+
+    private static Ticket readTicket(DataInputStream input, boolean scheduled) throws IOException {
+        long id = input.readLong();
+        String tenant = text(input);
+        String key = text(input);
+        Units requested = vector(input);
+        int priority = input.readInt();
+        long duration = input.readLong();
+        long enqueuedAt = input.readLong();
+        long notBefore = scheduled ? input.readLong() : 0L;
+        return new Ticket(id, tenant, key, requested, priority, duration, enqueuedAt, notBefore,
+            Ticket.Stage.WAITING);
     }
 
     private static void text(DataOutputStream output, String value) throws IOException {

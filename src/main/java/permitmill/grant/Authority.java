@@ -92,13 +92,13 @@ public final class Authority implements AutoCloseable {
         }
     }
 
-    public synchronized RequestView submit(String tenant, String key, Units requested, int priority, long duration)
-            throws IOException {
+    public synchronized RequestView submit(String tenant, String key, Units requested, int priority, long duration,
+                                           long notBefore) throws IOException {
         var identity = new Ticket.RequestKey(tenant, key);
         return transact(Operation.SUBMIT, tx -> {
             Ticket existing = tx.state.queue.get(identity);
             if (existing != null) {
-                if (!existing.matches(requested, priority, duration)) {
+                if (!existing.matches(requested, priority, duration, notBefore)) {
                     throw ApiFailure.conflict("request key was already used with different parameters");
                 }
                 return tx.view(existing.id());
@@ -108,7 +108,9 @@ public final class Authority implements AutoCloseable {
             }
             tx.state.ledger.requireKnown(requested);
             long id = tx.state.queue.nextId();
-            tx.add(new Event.Submit(new Ticket(id, tenant, key, requested, priority, duration, tx.time, Ticket.Stage.WAITING)));
+            var ticket = new Ticket(id, tenant, key, requested, priority, duration, tx.time, notBefore,
+                Ticket.Stage.WAITING);
+            tx.add(notBefore > 0 ? new Event.SubmitScheduled(ticket) : new Event.Submit(ticket));
             tx.schedule();
             return tx.view(id);
         });
@@ -408,15 +410,19 @@ public final class Authority implements AutoCloseable {
             for (long term : expiredLeases) {
                 closeLease(term, Lease.End.EXPIRED, "");
             }
-            if (promote && (!expiredOffers.isEmpty() || !expiredLeases.isEmpty())) {
+            // Re-evaluate on every transaction so a ticket whose time gate opens is scheduled even
+            // when no stock, quota or offer state changed.
+            if (promote) {
                 schedule();
             }
         }
 
         void schedule() {
             // Evaluate candidates against the diminishing quantity, following priority then ticket ID.
+            // A ticket whose earliest-grant moment has not arrived is skipped, so feasible later
+            // candidates keep moving instead of blocking behind a closed gate.
             for (Ticket ticket : state.queue.waiting()) {
-                if (WaitingRoom.eligible(state.ledger, ticket)) {
+                if (WaitingRoom.eligible(state.ledger, ticket, time)) {
                     long deadline = Math.addExact(time, offerWindow);
                     add(new Event.Reserve(new Offer(ticket.id(), time, deadline)));
                 }

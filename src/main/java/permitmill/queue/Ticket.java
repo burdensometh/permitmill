@@ -7,7 +7,7 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 
 public record Ticket(long id, String tenant, String key, Units requested, int priority,
-                     long duration, long enqueuedAt, Stage stage) {
+                     long duration, long enqueuedAt, long notBefore, Stage stage) {
     public enum Stage {
         WAITING, OFFERED, CLAIMED, OFFER_EXPIRED
     }
@@ -29,7 +29,7 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
         new RequestKey(tenant, key);
         Objects.requireNonNull(requested);
         Objects.requireNonNull(stage);
-        if (id < 1 || requested.isEmpty() || enqueuedAt < 0) {
+        if (id < 1 || requested.isEmpty() || enqueuedAt < 0 || notBefore < 0) {
             throw new IllegalArgumentException("invalid ticket");
         }
         if (priority < LOWEST_PRIORITY || priority > HIGHEST_PRIORITY) {
@@ -54,8 +54,13 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
         return new RequestKey(tenant, key);
     }
 
-    public boolean matches(Units vector, int requestedPriority, long requestedDuration) {
-        return requested.equals(vector) && priority == requestedPriority && duration == requestedDuration;
+    public boolean matches(Units vector, int requestedPriority, long requestedDuration, long requestedNotBefore) {
+        return requested.equals(vector) && priority == requestedPriority && duration == requestedDuration
+            && notBefore == requestedNotBefore;
+    }
+
+    public boolean gateOpenAt(long time) {
+        return time >= notBefore;
     }
 
     public Ticket changeStage(Stage next) {
@@ -67,7 +72,7 @@ public record Ticket(long id, String tenant, String key, Units requested, int pr
         if (!allowed) {
             throw new IllegalStateException("invalid ticket transition from " + stage + " to " + next);
         }
-        return new Ticket(id, tenant, key, requested, priority, duration, enqueuedAt, next);
+        return new Ticket(id, tenant, key, requested, priority, duration, enqueuedAt, notBefore, next);
     }
 
     public Ledger.Reservation reservation() {

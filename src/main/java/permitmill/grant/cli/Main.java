@@ -3,6 +3,7 @@ package permitmill.grant.cli;
 import permitmill.grant.Authority;
 import permitmill.grant.http.Json;
 import permitmill.grant.http.Representation;
+import permitmill.journal.Mapping;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -39,6 +40,7 @@ public final class Main {
                                  [--offer-ms MILLIS] [--fixture-clock MILLIS]
                                  [--fixture-worker-delay MILLIS] [--fixture-fault OPERATION:BOUNDARY]
                 permitmill verify --journal PATH
+                permitmill migrate --journal PATH --output PATH --mapping PATH
                 permitmill client --url URL [--token-file PATH] [--method GET|POST] [--form KEY=VALUE&...]
                 """);
             return 0;
@@ -47,6 +49,7 @@ public final class Main {
         return switch (args[0]) {
             case "serve" -> serve(options);
             case "verify" -> verify(options);
+            case "migrate" -> migrate(options);
             case "client" -> LocalClient.execute(options);
             default -> throw new IllegalArgumentException("unknown command: " + args[0]);
         };
@@ -59,7 +62,7 @@ public final class Main {
             Runtime.getRuntime().addShutdownHook(hook);
             try {
                 int port = running.start();
-                System.out.printf("READY port=%d format=v1%n", port);
+                System.out.printf("READY port=%d format=v%d%n", port, running.format());
                 System.out.flush();
                 running.await();
             } finally {
@@ -77,6 +80,24 @@ public final class Main {
         var options = Options.values(args, Set.of("journal"));
         var file = Path.of(Options.required(options, "journal"));
         System.out.println(Json.stringify(Representation.audit(Authority.inspect(file))));
+        return 0;
+    }
+
+    private static int migrate(String[] args) throws IOException {
+        var options = Options.values(args, Set.of("journal", "output", "mapping"));
+        var source = Path.of(Options.required(options, "journal"));
+        var target = Path.of(Options.required(options, "output"));
+        var mapping = Mapping.load(Path.of(Options.required(options, "mapping")));
+        var result = Authority.migrate(source, target, mapping);
+        var entries = new java.util.ArrayList<java.util.Map<String, Object>>();
+        for (Mapping.Entry entry : result.mapping().entries()) {
+            entries.add(Json.object("resource", entry.legacy(), "standardResource", entry.standard(),
+                "multiplier", entry.multiplier()));
+        }
+        var summary = Json.object("format", result.format(), "sequence", result.sequence(),
+            "effectiveTime", result.effectiveTime(), "frames", result.frames(),
+            "sourceBytes", result.sourceBytes(), "targetBytes", result.targetBytes(), "unitMapping", entries);
+        System.out.println(Json.stringify(summary));
         return 0;
     }
 }

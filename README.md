@@ -1,6 +1,6 @@
 # PermitMill
 
-PermitMill is a Java 21 authority for simultaneously reserving several kinds of capacity, claiming the reservation as a timed lease, and settling controlled work against the lease term. The authority writes a durable version 1 journal. A private stock ledger accounts for offered and active units. A held unit can represent a CPU slot, an I/O slot, or another integer-valued resource on the same authority.
+PermitMill is a Java 21 authority for simultaneously reserving several kinds of capacity, claiming the reservation as a timed lease, and settling controlled work against the lease term. The authority writes a durable version 1 journal and can migrate it, via fixed integer unit mappings, to a version 2 standard-unit journal. A private stock ledger accounts for offered and active units. A held unit can represent a CPU slot, an I/O slot, or another integer-valued resource on the same authority.
 
 ## Build and run
 
@@ -61,3 +61,21 @@ python3 bench/benchmark.py --jar build/permitmill.jar --output ./demo-output/ben
 Use fresh output directories. The demo creates two local tenants, exercises contention, shrink, renewal and settlement, writes an original v1 file via the normal service and reopens it. The benchmark checks the expected grant order at three queue sizes. The process fixtures use fake time and can deliberately stop the fixture authority before append, mid-frame, or after force. Fixture controls are startup options. The fake-clock endpoint exists only if a fixture clock was selected.
 
 The journal starts with `50 4d 4a 01 00 00 00 00`. Each frame has a big-endian length and CRC32C, followed by sequence, effective time, operation, event count and typed events. The writer forces a complete frame before making the new state visible. The verifier locks and reads the file without altering it. Serving truncates an incomplete final frame to the verified prefix. An invalid complete frame prevents startup.
+
+## Standard-unit migration (v1 to v2)
+
+When a resource is metered under a new name and standard unit, the legacy quantities are rescaled by fixed integer multipliers. The offline `migrate` command converts a complete v1 journal into a version 2 journal without ever modifying the source file: the target is built in a sibling temporary file and published with an atomic move, so a failed switch leaves the original v1 journal byte-for-byte readable.
+
+The mapping file holds one `legacy standard multiplier` rule per line; blank lines and `#` comments are ignored, names follow the resource-name rules and the multiplier is a positive integer not exceeding `1,000,000,000`. The mapping must be injective (two legacy names cannot share one standard name) and cover **every** legacy resource that appears in the journal.
+
+```sh
+java -jar build/permitmill.jar migrate \
+  --journal ./local/journal-v1.pmj --output ./local/journal-v2.pmj --mapping ./local/units.txt
+# units.txt:
+# cpu cores 1000
+# io  iops  10
+```
+
+The conversion rescales, under one consistent unit, the configured **capacity**, every tenant **quota** (the unlimited `-1` sentinel is preserved), and every reservation vector — unclaimed offers, waiting tickets and claimed leases alike. Ticket ids, lease terms, offer/lease deadlines, journal sequence numbers and effective times are untouched, so the v2 ledger stays directly reconcilable against v1 records. A missing mapping, a non-injective mapping, an overflow, or any converted quantity above `1,000,000,000` aborts the switch and publishes no target; an incomplete final frame is also rejected (reopen the journal under v1 first to truncate it).
+
+A v2 journal keeps the same frame encoding but begins with `50 4d 4a 02 00 00 00 00`, followed by a self-describing block that records the applied mapping for later reconciliation. Serving a v2 journal appends v2 frames and reports `"format": 2` on `/health` and in the audit journal block; all subsequent capacity shrinks, renewals and releases operate in standard units, and after a reopen the available capacity and capacity debt match the rescaled reservations. New journals created by `serve` still use the v1 header until explicitly migrated. The `verify` command reads either format without changing the file.

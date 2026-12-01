@@ -76,9 +76,12 @@ public final class Representation {
     }
 
     public static Map<String, Object> journal(Journal.Metadata metadata) {
-        return object("format", 1, "sequence", metadata.seq(), "effectiveTime", metadata.effectiveTime(),
-            "validBytes", metadata.validBytes(), "discardedTailBytes", metadata.discardedTailBytes(),
-            "sessionFlushes", metadata.flushes());
+        var mapping = new java.util.ArrayList<Map<String, Object>>();
+        metadata.unitMapping().forEach(entry -> mapping.add(object("resource", entry.legacy(),
+            "standardResource", entry.standard(), "multiplier", entry.multiplier())));
+        return object("format", metadata.format(), "sequence", metadata.seq(), "effectiveTime",
+            metadata.effectiveTime(), "validBytes", metadata.validBytes(), "discardedTailBytes",
+            metadata.discardedTailBytes(), "sessionFlushes", metadata.flushes(), "unitMapping", mapping);
     }
 
     private static Map<String, Object> quotas(Map<String, Map<String, Ledger.Quota>> input) {

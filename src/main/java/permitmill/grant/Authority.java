@@ -6,6 +6,8 @@ import permitmill.journal.Batch;
 import permitmill.journal.Event;
 import permitmill.journal.FaultControl;
 import permitmill.journal.Journal;
+import permitmill.journal.Mapping;
+import permitmill.journal.Migration;
 import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
 import permitmill.lease.Receipt;
@@ -90,6 +92,25 @@ public final class Authority implements AutoCloseable {
             }
             throw failure;
         }
+    }
+
+    /**
+     * Upgrade a complete v1 journal into the standard-unit v2 journal. Every converted transaction
+     * is replayed through a fresh state machine before the target file is published, so a mapping
+     * gap or an out-of-range conversion aborts the switch and leaves the original v1 file readable.
+     * Ticket ids, lease terms, deadlines and journal sequence numbers are preserved.
+     */
+    public static Migration.Result migrate(Path source, Path target, Mapping mapping) throws IOException {
+        var verifier = new AuthorityState();
+        Migration.Result result = Migration.run(source, target, mapping, verifier::replay);
+        // Re-validate the assembled inventory view (available capacity and quota debt) as a whole.
+        verifier.verify(result.effectiveTime());
+        return result;
+    }
+
+    /** Journal format of the open log: {@code 1} for the legacy layout, {@code 2} for standard units. */
+    public synchronized int journalFormat() {
+        return journal.metadata().format();
     }
 
     public synchronized RequestView submit(String tenant, String key, Units requested, int priority, long duration)

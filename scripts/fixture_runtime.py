@@ -18,7 +18,7 @@ TEST_TOKENS = {
     "alpha": "fixture_alpha_Only_20261126",
     "beta": "fixture_beta_Only_20261126",
 }
-READY = re.compile(r"^READY port=(\d+) format=v1$", re.M)
+READY = re.compile(r"^READY port=(\d+) format=v(\d+)$", re.M)
 
 
 def digest(path):
@@ -64,8 +64,9 @@ class Fixture:
         self.scratch.cleanup()
 
     @contextlib.contextmanager
-    def open(self, label, *, clock=100, delay=0, fault=None, offer_ms=500):
-        command = ["java", "-jar", str(self.jar), "serve", "--journal", str(self.journal),
+    def open(self, label, *, clock=100, delay=0, fault=None, offer_ms=500, journal=None):
+        journal_path = self.journal if journal is None else pathlib.Path(journal)
+        command = ["java", "-jar", str(self.jar), "serve", "--journal", str(journal_path),
                    "--identities", str(self.auth), "--port", "0", "--offer-ms", str(offer_ms)]
         if clock is not None:
             command.extend(("--fixture-clock", str(clock)))
@@ -104,8 +105,9 @@ class Fixture:
 
         return eventually(probe, lambda port: port is not None)
 
-    def verify(self, label, expected=0):
-        command = ["java", "-jar", str(self.jar), "verify", "--journal", str(self.journal)]
+    def verify(self, label, expected=0, journal=None):
+        journal_path = self.journal if journal is None else pathlib.Path(journal)
+        command = ["java", "-jar", str(self.jar), "verify", "--journal", str(journal_path)]
         write_json(self.output / f"{label}.command.json", command)
         proc = subprocess.run(command, capture_output=True, check=False, timeout=15)
         (self.output / f"{label}.stdout").write_bytes(proc.stdout)
@@ -113,6 +115,23 @@ class Fixture:
         (self.output / f"{label}.exit").write_text(str(proc.returncode) + "\n", encoding="ascii")
         if proc.returncode != expected:
             raise AssertionError(f"verify returned {proc.returncode}: {proc.stderr.decode()}")
+        return json.loads(proc.stdout) if proc.stdout else None
+
+    def write_mapping(self, label, rows):
+        path = self.output / f"{label}.mapping.txt"
+        path.write_text("\n".join(rows) + "\n", encoding="ascii")
+        return path
+
+    def migrate(self, label, mapping_path, target, expected=0):
+        command = ["java", "-jar", str(self.jar), "migrate", "--journal", str(self.journal),
+                   "--output", str(target), "--mapping", str(mapping_path)]
+        write_json(self.output / f"{label}.command.json", command)
+        proc = subprocess.run(command, capture_output=True, check=False, timeout=15)
+        (self.output / f"{label}.stdout").write_bytes(proc.stdout)
+        (self.output / f"{label}.stderr").write_bytes(proc.stderr)
+        (self.output / f"{label}.exit").write_text(str(proc.returncode) + "\n", encoding="ascii")
+        if proc.returncode != expected:
+            raise AssertionError(f"migrate returned {proc.returncode}: {proc.stderr.decode()}")
         return json.loads(proc.stdout) if proc.stdout else None
 
 

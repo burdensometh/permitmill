@@ -100,7 +100,7 @@ public final class HttpGateway implements AutoCloseable {
         }
         if (raw.equals("/health")) {
             method(exchange, "GET");
-            return authority.ready() ? ok(object("status", "ready", "format", 1))
+            return authority.ready() ? ok(object("status", "ready", "format", authority.journalFormat()))
                 : failure(503, "unavailable", "authority must be reopened");
         }
         List<String> values = exchange.getRequestHeaders().get("Authorization");

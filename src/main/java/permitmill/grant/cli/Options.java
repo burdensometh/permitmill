@@ -16,7 +16,7 @@ import java.util.Set;
 record Options(Path journal, Path identities, InetSocketAddress address, long offerMillis,
                long workerDelay, FixtureClock fixtureClock, FaultControl fault) {
     private static final Set<String> FLAGS = Set.of("journal", "identities", "port", "address", "offer-ms",
-        "fixture-clock", "fixture-fault", "fixture-worker-delay");
+        "fixture-clock", "fixture-fault", "fixture-worker-delay", "mapping", "output");
 
     static Options parse(String[] args) throws UnknownHostException {
         var options = values(args, FLAGS);

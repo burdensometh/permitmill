@@ -4,6 +4,8 @@ import permitmill.grant.ApiFailure;
 import permitmill.grant.Authority;
 import permitmill.inventory.Units;
 import permitmill.journal.FaultControl;
+import permitmill.journal.Journal;
+import permitmill.journal.Mapping;
 import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
 import permitmill.queue.Ticket;
@@ -40,6 +42,9 @@ public final class AuthorityTest {
         run("active work interrupted by reopen", AuthorityTest::interrupted);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
         run("bad complete frame rejected without modifying bytes", AuthorityTest::corruptJournal);
+        run("v2 migration rescales capacity, quotas, offers and leases", AuthorityTest::migration);
+        run("v2 migration aborts on missing mapping and out-of-range conversion", AuthorityTest::migrationAborts);
+        run("v2 reopen serves standard-unit shrink, renew and release", AuthorityTest::v2Lifecycle);
         System.out.printf("Passed %d authority tests%n", count);
     }
 
@@ -298,6 +303,111 @@ public final class AuthorityTest {
     private static Authority.RequestView request(Authority authority, String tenant, String key,
                                                  String resources, int priority, long ttl) throws IOException {
         return authority.submit(tenant, key, Units.parse(resources), priority, ttl);
+    }
+
+    private static Mapping mapping(String... rows) {
+        var entries = new ArrayList<Mapping.Entry>();
+        for (String row : rows) {
+            String[] parts = row.split(" ", -1);
+            entries.add(new Mapping.Entry(parts[0], parts[1], Long.parseLong(parts[2])));
+        }
+        return new Mapping(entries);
+    }
+
+    private static void migration(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        Path v2 = file.resolveSibling("migrated-v2");
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 3);
+            authority.capacity("io", 2);
+            authority.quota("a", "cpu", 2);
+            request(authority, "a", "joint", "cpu=2,io=1", 0, 500);
+            var lease = authority.claim("a", 1).lease();
+            equal(1L, lease.term());
+            equal(600L, lease.expiresAt());
+            request(authority, "b", "wait", "cpu=1", 0, 500);
+        }
+        byte[] original = Files.readAllBytes(file);
+        var mapping = mapping("cpu cores 1000", "io iops 10");
+        var result = Authority.migrate(file, v2, mapping);
+        equal(2, result.format());
+        // The source v1 journal is never modified and stays readable.
+        equal(true, Arrays.equals(original, Files.readAllBytes(file)));
+        equal(1, Journal.inspect(file, batch -> { }).format());
+
+        var migrated = Authority.inspect(v2);
+        equal(2, migrated.journal().format());
+        // Capacity and quota moved to standard units under the same resource identity.
+        equal(3000L, migrated.inventory().get("cores").capacity());
+        equal(20L, migrated.inventory().get("iops").capacity());
+        equal(2000L, migrated.quotas().get("a").get("cores").limit());
+        // The claimed lease keeps its term and deadline but rescales its vector.
+        var lease = migrated.leases().getFirst();
+        equal(1L, lease.term());
+        equal(600L, lease.expiresAt());
+        equal(Units.parse("cores=2000,iops=10"), lease.units());
+        // The still-open offer (unclaimed reservation) is rescaled too.
+        equal(1000L, migrated.inventory().get("cores").occupied() - lease.units().get("cores"));
+        equal(1, migrated.offers().size());
+        equal(2L, migrated.offers().getFirst().ticketId());
+        // The mapping is carried in the v2 header for reconciliation.
+        equal(2, migrated.journal().unitMapping().size());
+    }
+
+    private static void migrationAborts(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 3);
+            authority.capacity("io", 2);
+            request(authority, "a", "joint", "cpu=1,io=1", 0, 100);
+        }
+        byte[] original = Files.readAllBytes(file);
+        Path target = file.resolveSibling("abort-v2");
+
+        // A legacy resource without a mapping stops the switch before any target is published.
+        rejects(IllegalArgumentException.class,
+            () -> Authority.migrate(file, target, mapping("cpu cores 1000")));
+        equal(false, Files.exists(target));
+        equal(true, Arrays.equals(original, Files.readAllBytes(file)));
+
+        // A multiplier that pushes a quantity past the supported range also aborts.
+        rejects(IllegalArgumentException.class,
+            () -> Authority.migrate(file, target, mapping("cpu cores 1000000000", "io iops 1")));
+        equal(false, Files.exists(target));
+        equal(true, Arrays.equals(original, Files.readAllBytes(file)));
+
+        // Two legacy names may not collapse onto one standard resource.
+        rejects(IllegalArgumentException.class,
+            () -> Authority.migrate(file, target, mapping("cpu same 1", "io same 1")));
+        equal(false, Files.exists(target));
+    }
+
+    private static void v2Lifecycle(Path file) throws Exception {
+        var clock = new FixtureClock(100);
+        Path v2 = file.resolveSibling("lifecycle-v2");
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 2);
+            request(authority, "a", "hold", "cpu=2", 0, 500);
+            authority.claim("a", 1);
+        }
+        Authority.migrate(file, v2, mapping("cpu cores 1000"));
+        try (var v2Authority = Authority.open(v2, new FixtureClock(120), 20, FaultControl.disabled())) {
+            equal(2, v2Authority.journalFormat());
+            // Standard-unit shrink creates debt while the rescaled lease stays reserved.
+            v2Authority.capacity("cores", 1000);
+            equal(1000L, v2Authority.audit().inventory().get("cores").debt());
+            // Renewal preserves the term and advances the original deadline (600 + 200).
+            var receipt = v2Authority.renew("a", 1, "r", 200);
+            equal(800L, receipt.expiresAt());
+            // Releasing frees the rescaled units and clears the capacity debt after reopen.
+            v2Authority.release("a", 1, "done");
+            equal(0L, v2Authority.audit().inventory().get("cores").occupied());
+        }
+        var reopened = Authority.inspect(v2);
+        equal(2, reopened.journal().format());
+        equal(0L, reopened.inventory().get("cores").debt());
+        equal(1000L, reopened.inventory().get("cores").available());
+        equal(Lease.End.RELEASED, reopened.leases().getFirst().end());
     }
 
     private static void run(String name, Scenario scenario) throws Exception {

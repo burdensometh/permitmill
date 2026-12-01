@@ -57,6 +57,10 @@ final class RunningService implements AutoCloseable {
         return gateway.port();
     }
 
+    int format() {
+        return authority.journalFormat();
+    }
+
     void await() throws InterruptedException {
         ended.await();
     }

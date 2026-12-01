@@ -50,6 +50,7 @@ def partial(jar, root):
             assert service.release("alpha", term, "finish") == receipt
             assert service.view("beta", b)["stage"] == "OFFERED"
             assert service.audit()["journal"]["sequence"] == sequence
+            assert service.request("admin", "/v1/admin/expiries")["notices"] == []
         final = fixture.verify("inspect-final")
     return {"scenario": "torn RELEASE", "exit": 81, "raw_sha256": before,
             "discarded_tail": inspected["journal"]["discardedTailBytes"], "final_sequence": final["journal"]["sequence"]}

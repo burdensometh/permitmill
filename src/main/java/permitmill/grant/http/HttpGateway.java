@@ -5,6 +5,8 @@ import com.sun.net.httpserver.HttpServer;
 import permitmill.grant.ApiFailure;
 import permitmill.grant.Authority;
 import permitmill.inventory.Units;
+import permitmill.lease.ExpiryCursor;
+import permitmill.lease.ExpiryLog;
 import permitmill.lease.FixtureClock;
 import permitmill.queue.Ticket;
 import permitmill.worker.Supervisor;
@@ -95,7 +97,9 @@ public final class HttpGateway implements AutoCloseable {
 
     private Response route(HttpExchange exchange) throws IOException {
         String raw = exchange.getRequestURI().getRawPath();
-        if (exchange.getRequestURI().getRawQuery() != null || raw == null || !SAFE_PATH.matcher(raw).matches()) {
+        String rawQuery = exchange.getRequestURI().getRawQuery();
+        boolean paged = raw != null && raw.equals("/v1/admin/expiries");
+        if ((rawQuery != null && !paged) || raw == null || !SAFE_PATH.matcher(raw).matches()) {
             throw new WireFailure(404, "not_found", "route was not found");
         }
         if (raw.equals("/health")) {
@@ -196,6 +200,12 @@ public final class HttpGateway implements AutoCloseable {
     }
 
     private Response admin(HttpExchange exchange, String[] path) throws IOException {
+        if (path.length < 4) {
+            throw notFound();
+        }
+        if (path[3].equals("expiries")) {
+            return expiries(exchange, path);
+        }
         if (path.length != 4) {
             throw notFound();
         }
@@ -241,6 +251,42 @@ public final class HttpGateway implements AutoCloseable {
             }
             default -> throw notFound();
         };
+    }
+
+    private Response expiries(HttpExchange exchange, String[] path) throws IOException {
+        if (path.length != 4) {
+            throw notFound();
+        }
+        method(exchange, "GET");
+        Map<String, String> query = query(exchange.getRequestURI().getRawQuery());
+        ExpiryCursor after = ExpiryCursor.parse(query.get("after"));
+        int limit = query.containsKey("limit")
+            ? (int) Form.parseNumber(query.get("limit"), "limit", 1, ExpiryLog.maxLimit())
+            : ExpiryLog.defaultLimit();
+        return ok(Representation.expiries(authority.expiries(after, limit)));
+    }
+
+    /** Parses a strict query string without repeating or unknown fields. */
+    private static Map<String, String> query(String raw) {
+        var values = new java.util.LinkedHashMap<String, String>();
+        if (raw == null || raw.isEmpty()) {
+            return values;
+        }
+        for (String entry : raw.split("&", -1)) {
+            int equals = entry.indexOf('=');
+            if (equals <= 0) {
+                throw new IllegalArgumentException("malformed query");
+            }
+            String key = java.net.URLDecoder.decode(entry.substring(0, equals), StandardCharsets.UTF_8);
+            String value = java.net.URLDecoder.decode(entry.substring(equals + 1), StandardCharsets.UTF_8);
+            if (!Set.of("after", "limit").contains(key)) {
+                throw new IllegalArgumentException("unexpected query field");
+            }
+            if (values.putIfAbsent(key, value) != null) {
+                throw new IllegalArgumentException("repeated query field: " + key);
+            }
+        }
+        return values;
     }
 
     private static long id(String[] path) {

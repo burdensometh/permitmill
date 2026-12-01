@@ -45,11 +45,24 @@ def scenarios(jar, directory):
             assert service.view("beta", b["id"])["stage"] == "OFFERED"
             assert service.audit()["inventory"]["cpu"]["occupied"] == 0
             b_lease = service.claim("beta", b["id"])
+            assert service.request("admin", "/v1/admin/expiries") == {
+                "after": "0.0", "next": "0.0", "more": False, "notices": []}
             fenced = service.launch("beta", b_lease["term"], "expires")
             snapshot = service.clock(b_lease["expiresAt"])
             assert snapshot["leases"][-1]["outcome"] == "EXPIRED"
             assert service.action("beta", fenced["id"])["outcome"] == "FENCED"
             assert snapshot["inventory"]["io"]["occupied"] == 0
+            service.request("beta", "/v1/admin/expiries", expected=403)
+            page = service.request("admin", "/v1/admin/expiries")
+            assert [notice["term"] for notice in page["notices"]] == [b_lease["term"]]
+            assert page["notices"][0]["request"] == b["id"] and page["notices"][0]["outcome"] == "EXPIRED"
+            assert page["next"] == page["notices"][0]["cursor"] == snapshot["expiryCursor"]
+            assert not page["more"]
+            assert service.request("admin", f"/v1/admin/expiries?after={page['next']}")["notices"] == []
+            assert service.request("admin", f"/v1/admin/expiries?after=0&limit=1")["more"] is False
+            service.request("admin", "/v1/admin/expiries", form=None, method="POST", expected=405)
+            for query in ("after=bad", "limit=0", "limit=1001", "extra=1", "after=1.1&after=1.2"):
+                service.request("admin", f"/v1/admin/expiries?{query}", expected=400)
             capped = service.submit("beta", "revocation", "cpu=1")
             to_revoke = service.claim("beta", capped["id"])
             attempt = service.launch("beta", to_revoke["term"], "will be revoked")

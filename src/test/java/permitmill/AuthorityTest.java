@@ -4,6 +4,8 @@ import permitmill.grant.ApiFailure;
 import permitmill.grant.Authority;
 import permitmill.inventory.Units;
 import permitmill.journal.FaultControl;
+import permitmill.lease.ExpiryCursor;
+import permitmill.lease.ExpiryNotice;
 import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
 import permitmill.queue.Ticket;
@@ -38,6 +40,9 @@ public final class AuthorityTest {
         run("lease expiry during capacity update obeys new limit", AuthorityTest::expiryOnShrink);
         run("worker authorization, outcome and replay", AuthorityTest::worker);
         run("active work interrupted by reopen", AuthorityTest::interrupted);
+        run("lease expiry stream excludes renew, release and offer expiry", AuthorityTest::expiryStream);
+        run("expiry cursors survive reopen and page after a known event", AuthorityTest::expiryCursor);
+        run("reconnect backfills offline expiry after the saved cursor", AuthorityTest::expiryBackfill);
         run("exclusive writer, read-only verifier and truncated tail", AuthorityTest::journal);
         run("bad complete frame rejected without modifying bytes", AuthorityTest::corruptJournal);
         System.out.printf("Passed %d authority tests%n", count);
@@ -257,6 +262,128 @@ public final class AuthorityTest {
             equal(1L, again.audit().inventory().get("cpu").occupied());
             again.release("a", 1, "release");
             equal(0L, again.audit().inventory().get("cpu").occupied());
+        }
+    }
+
+    private static void expiryStream(Path file) throws Exception {
+        var clock = new FixtureClock(0);
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 3);
+            request(authority, "a", "renewed", "cpu=1", 0, 10);
+            var renewed = authority.claim("a", 1).lease();
+            authority.renew("a", renewed.term(), "r", 100);
+            request(authority, "a", "released", "cpu=1", 0, 10);
+            authority.claim("a", 2);
+            authority.release("a", 2, "done");
+            request(authority, "b", "expiring", "cpu=1", 0, 20);
+            var expired = authority.claim("b", 3).lease();
+            request(authority, "b", "offer-only", "cpu=1", 0, 500);
+            equal(List.of(4L), authority.audit().offers().stream().map(offer -> offer.ticketId()).toList());
+            clock.advanceTo(20);
+            authority.audit();
+            var page = authority.expiries(ExpiryCursor.START, 100);
+            equal(1, page.notices().size());
+            var notice = page.notices().getFirst();
+            equal(expired.term(), notice.term());
+            equal(3L, notice.request());
+            equal("b", notice.tenant());
+            equal(20L, notice.effectiveAt());
+            equal(20L, notice.expiresAt());
+            equal(false, page.more());
+            equal(notice.cursor(), page.next());
+            equal(notice.cursor(), authority.audit().expiryCursor());
+            // The sweep only names lease expiry: the surviving offer never enters the stream.
+            equal(1L, authority.audit().inventory().get("cpu").occupied());
+        }
+        try (var again = open(file, clock)) {
+            var page = again.expiries(ExpiryCursor.parse("0"), 100);
+            equal(1, page.notices().size());
+            equal(3L, page.notices().getFirst().request());
+            equal(1, again.audit().expiries());
+            request(again, "b", "offer-expires", "cpu=1", 0, 500);
+            clock.advanceTo(40);
+            again.audit();
+            equal(1, again.audit().expiries());
+            equal(Ticket.Stage.OFFER_EXPIRED, again.request("b", 4).ticket().stage());
+        }
+    }
+
+    private static void expiryBackfill(Path file) throws Exception {
+        var clock = new FixtureClock(0);
+        String saved;
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 2);
+            request(authority, "a", "early", "cpu=1", 0, 10);
+            authority.claim("a", 1);
+            clock.advanceTo(10);
+            authority.audit();
+            // The observer disconnects after reading this one notice.
+            saved = authority.expiries(ExpiryCursor.START, 100).next().toString();
+            request(authority, "b", "later", "cpu=1", 0, 30);
+            authority.claim("b", 2);
+        }
+        // While offline, fixture time passes the second deadline.
+        clock.advanceTo(200);
+        try (var again = open(file, clock)) {
+            // Reconnecting yields the missed expiry after the persisted cursor, and only that one.
+            var caughtUp = again.expiries(ExpiryCursor.parse(saved), 100);
+            equal(1, caughtUp.notices().size());
+            equal(2L, caughtUp.notices().getFirst().request());
+            equal(200L, caughtUp.notices().getFirst().effectiveAt());
+            equal(Lease.End.EXPIRED, again.lease("b", 2).end());
+            // A paged reader walks the stream once in order without repeats or gaps.
+            var walked = new ArrayList<Long>();
+            ExpiryCursor cursor = ExpiryCursor.START;
+            while (true) {
+                var page = again.expiries(cursor, 1);
+                page.notices().forEach(notice -> walked.add(notice.request()));
+                cursor = page.next();
+                if (!page.more()) {
+                    break;
+                }
+            }
+            equal(List.of(1L, 2L), walked);
+        }
+    }
+
+    private static void expiryCursor(Path file) throws Exception {
+        var clock = new FixtureClock(0);
+        String saved;
+        try (var authority = open(file, clock)) {
+            authority.capacity("cpu", 2);
+            request(authority, "a", "one", "cpu=1", 0, 10);
+            request(authority, "b", "two", "cpu=1", 0, 10);
+            authority.claim("a", 1);
+            authority.claim("b", 2);
+            clock.advanceTo(10);
+            authority.audit();
+            var page = authority.expiries(ExpiryCursor.START, 100);
+            // Both expiries share one frame, so each keeps a distinct position cursor.
+            equal(2, page.notices().size());
+            var first = page.notices().get(0);
+            var second = page.notices().get(1);
+            equal(first.cursor().sequence(), second.cursor().sequence());
+            equal(1, first.cursor().position());
+            equal(2, second.cursor().position());
+            equal(1, authority.expiries(first.cursor(), 100).notices().size());
+            equal(0, authority.expiries(second.cursor(), 100).notices().size());
+            equal(1, authority.expiries(ExpiryCursor.START, 1).notices().size());
+            equal(true, authority.expiries(ExpiryCursor.START, 1).more());
+            rejects(IllegalArgumentException.class, () -> authority.expiries(ExpiryCursor.START, 0));
+            rejects(IllegalArgumentException.class, () -> ExpiryCursor.parse("bad-cursor"));
+            saved = second.cursor().toString();
+        }
+        // A later service resumes after the cursor persisted by the earlier reader.
+        try (var again = open(file, clock)) {
+            ExpiryCursor resumed = ExpiryCursor.parse(saved);
+            equal(0, again.expiries(resumed, 100).notices().size());
+            request(again, "a", "three", "cpu=1", 0, 10);
+            again.claim("a", 3);
+            clock.advanceTo(20);
+            again.audit();
+            ExpiryNotice next = again.expiries(resumed, 100).notices().getFirst();
+            equal(3L, next.request());
+            equal(false, next.cursor().compareTo(resumed) <= 0);
         }
     }
 

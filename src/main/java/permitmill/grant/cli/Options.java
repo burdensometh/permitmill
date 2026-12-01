@@ -72,7 +72,7 @@ record Options(Path journal, Path identities, InetSocketAddress address, long of
         return value;
     }
 
-    private static long number(String source, String name, long min, long max) {
+    static long number(String source, String name, long min, long max) {
         try {
             long value = Long.parseLong(source);
             if (value >= min && value <= max) {

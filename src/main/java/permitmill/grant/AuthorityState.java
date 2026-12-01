@@ -3,6 +3,8 @@ package permitmill.grant;
 import permitmill.inventory.Ledger;
 import permitmill.journal.Batch;
 import permitmill.journal.Event;
+import permitmill.lease.ExpiryCursor;
+import permitmill.lease.ExpiryLog;
 import permitmill.lease.Lease;
 import permitmill.lease.LeaseTable;
 import permitmill.queue.Ticket;
@@ -19,6 +21,7 @@ final class AuthorityState {
     final OfferTable offers;
     final LeaseTable leases;
     final ActionTable attempts;
+    final ExpiryLog expiries;
 
     AuthorityState() {
         ledger = new Ledger();
@@ -26,6 +29,7 @@ final class AuthorityState {
         offers = new OfferTable();
         leases = new LeaseTable();
         attempts = new ActionTable();
+        expiries = new ExpiryLog();
     }
 
     private AuthorityState(AuthorityState original) {
@@ -34,6 +38,7 @@ final class AuthorityState {
         offers = original.offers.copy();
         leases = original.leases.copy();
         attempts = original.attempts.copy();
+        expiries = original.expiries.copy();
     }
 
     AuthorityState copy() {
@@ -41,13 +46,14 @@ final class AuthorityState {
     }
 
     void replay(Batch batch) {
-        for (Event event : batch.events()) {
-            apply(batch.time(), batch.operation(), event);
+        var events = batch.events();
+        for (int index = 0; index < events.size(); index++) {
+            apply(batch.time(), batch.operation(), events.get(index), new ExpiryCursor(batch.seq(), index + 1));
         }
         verify(batch.time());
     }
 
-    void apply(long time, Batch.Operation operation, Event event) {
+    void apply(long time, Batch.Operation operation, Event event, ExpiryCursor cursor) {
         switch (event) {
             case Event.Capacity capacity -> {
                 require(operation == Batch.Operation.CAPACITY, "capacity operation mismatch");
@@ -74,7 +80,7 @@ final class AuthorityState {
                 require(operation == Batch.Operation.RENEW, "renew operation mismatch");
                 leases.renew(renewal.term(), renewal.key(), renewal.extension(), renewal.expiresAt(), time);
             }
-            case Event.EndLease end -> end(time, operation, end);
+            case Event.EndLease end -> end(time, operation, end, cursor);
             case Event.Revoke revoke -> {
                 require(operation == Batch.Operation.REVOKE, "revocation operation mismatch");
                 var lease = leases.revoke(revoke.term(), revoke.key(), revoke.reason(), time);
@@ -88,7 +94,7 @@ final class AuthorityState {
         }
     }
 
-    private void end(long time, Batch.Operation operation, Event.EndLease event) {
+    private void end(long time, Batch.Operation operation, Event.EndLease event, ExpiryCursor cursor) {
         switch (event.reason()) {
             case RELEASED -> require(operation == Batch.Operation.RELEASE, "release operation mismatch");
             case WORK_SUCCEEDED, WORK_FAILED -> {
@@ -103,6 +109,9 @@ final class AuthorityState {
         }
         var ended = leases.close(event.term(), event.reason(), event.key(), time);
         ledger.release(queue.require(ended.ticketId()).reservation());
+        if (event.reason() == Lease.End.EXPIRED) {
+            expiries.record(cursor, ended);
+        }
     }
 
     private void finish(long time, Batch.Operation operation, Event.FinishWork event) {

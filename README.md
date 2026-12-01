@@ -41,11 +41,14 @@ Mutation bodies use `application/x-www-form-urlencoded`. The claim route uses an
 | POST | `/v1/admin/capacity` | `resource`, `quantity` | Updated audited stock |
 | POST | `/v1/admin/quota` | `tenant`, `resource`, `limit` | Updated audited stock and quotas |
 | POST | `/v1/admin/revoke` | `term`, `key`, `reason` | Durable administrator revocation receipt |
-| GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases and attempts |
+| GET | `/v1/admin/audit` | | Stock, waiting order, offers, leases, attempts and expiry stream tail |
+| GET | `/v1/admin/expiries` | query `after`, optional `limit` | Committed lease-expiry notices after a cursor |
 
 A vector such as `cpu=2,io=1` is reserved in full. The scheduler considers higher priority before lower priority, then earlier tickets first. It may pass over an unsatisfiable ticket. An offer holds the exact vector until claim or the offer deadline. Shrinking stock or a quota may create debt and retains already reserved units. A quota limit of `-1` removes the limit. Configured quantities can be zero.
 
 Deadlines use milliseconds as exclusive upper bounds. Renewal adds the extension to the prior deadline and the remaining horizon is limited to one hour. The same mutation key and arguments replay the stored receipt. A request key is unique within its tenant. The authority serializes transitions for one journal and uses an exclusive writer lock.
+
+The lease-expiry stream reports only forced lease expiry: the release of capacity when a term reaches its deadline. Each notice carries `cursor`, `term`, `request`, `tenant`, `expiresAt`, `effectiveAt` and `outcome`, and the expiry is committed in the same transaction that frees its units. A cursor is the frame sequence plus the one-based event position inside that frame, so several expiries in one transaction have distinct stable cursors. Reads return only committed notices strictly after the given cursor, capped by `limit` (default 100, maximum 1000) with `next` and `more` for continuation. Because the cursor names a durable event, a newly connected service resumes from the same stream by reading the journal: `java -jar build/permitmill.jar expiries --journal PATH --after CURSOR`. Renewal, owner release, work settlement, administrative revocation and the expiry of an unclaimed offer never appear in this stream.
 
 The only worker action is a fixed Java subprocess that returns the SHA-256 digest of the attempt identifier and input. An accepted result settles the lease and frees the capacity in the same durable transaction. An expired, released or administratively revoked term fences its pending work. Reopening marks previously started but unsettled work interrupted if its lease is still active. That lease may be released explicitly or expire. The authority keeps bounded in-memory ticket and action history over one v1 journal.
 
@@ -53,6 +56,7 @@ The only worker action is a fixed Java subprocess that returns the SHA-256 diges
 
 ```sh
 java -jar build/permitmill.jar verify --journal ./local/journal.pmj
+java -jar build/permitmill.jar expiries --journal ./local/journal.pmj --after 0 --limit 100
 python3 demo/demo.py --jar build/permitmill.jar --output ./demo-output/demo
 python3 tests/fault_process.py --jar build/permitmill.jar --output ./demo-output/fault
 python3 bench/benchmark.py --jar build/permitmill.jar --output ./demo-output/bench

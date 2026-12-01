@@ -6,6 +6,9 @@ import permitmill.journal.Batch;
 import permitmill.journal.Event;
 import permitmill.journal.FaultControl;
 import permitmill.journal.Journal;
+import permitmill.lease.ExpiryCursor;
+import permitmill.lease.ExpiryLog;
+import permitmill.lease.ExpiryPage;
 import permitmill.lease.FixtureClock;
 import permitmill.lease.Lease;
 import permitmill.lease.Receipt;
@@ -42,9 +45,10 @@ public final class Authority implements AutoCloseable {
 
     public record Audit(long now, Journal.Metadata journal, Map<String, Ledger.Resource> inventory,
                         Map<String, Map<String, Ledger.Quota>> quotas, List<Long> waiting, List<Offer> offers, List<Lease> leases,
-                        List<Attempt> attempts, int receipts) {
+                        List<Attempt> attempts, int receipts, ExpiryCursor expiryCursor, int expiries) {
         private Audit withJournal(Journal.Metadata metadata) {
-            return new Audit(now, metadata, inventory, quotas, waiting, offers, leases, attempts, receipts);
+            return new Audit(now, metadata, inventory, quotas, waiting, offers, leases, attempts, receipts,
+                expiryCursor, expiries);
         }
     }
 
@@ -241,6 +245,23 @@ public final class Authority implements AutoCloseable {
         }).atSequence(journal.metadata().seq());
     }
 
+    /**
+     * Reads committed lease-expiry notices strictly after {@code after}, up to {@code limit}.
+     *
+     * <p>The call is a read of already forced journal state: it appends nothing, so expiry notices
+     * for the current clock are produced only by a service transaction that committed them. A
+     * cursor names a durable event, so any service over the same journal continues from it.
+     */
+    public synchronized ExpiryPage expiries(ExpiryCursor after, int limit) throws IOException {
+        if (limit < 1 || limit > ExpiryLog.maxLimit()) {
+            throw new IllegalArgumentException("expiry read limit out of range");
+        }
+        if (unavailable) {
+            throw new IOException("authority is unavailable; reopen is required");
+        }
+        return state.expiries.read(after, limit);
+    }
+
     public synchronized Attempt startWork(String tenant, long term, String payload, Start launcher) throws IOException {
         Attempt.checkPayload(payload);
         var launch = transact(Operation.START_WORK, tx -> {
@@ -337,11 +358,25 @@ public final class Authority implements AutoCloseable {
         return snapshot(recovered, metadata.effectiveTime(), metadata);
     }
 
+    /**
+     * Reads the committed expiry notice stream from a journal without taking the writer role, so a
+     * newly connected reader resumes after a cursor produced by any earlier service.
+     */
+    public static ExpiryPage inspectExpiries(Path file, ExpiryCursor after, int limit) throws IOException {
+        if (limit < 1 || limit > ExpiryLog.maxLimit()) {
+            throw new IllegalArgumentException("expiry read limit out of range");
+        }
+        var recovered = new AuthorityState();
+        Journal.inspect(file, recovered::replay);
+        return recovered.expiries.read(after, limit);
+    }
+
     private static Audit snapshot(AuthorityState state, long time, Journal.Metadata metadata) {
         state.verify(time);
         return new Audit(time, metadata, state.ledger.snapshot(), state.ledger.quotaSnapshot(),
             state.queue.waiting().stream().map(Ticket::id).toList(), state.offers.current(),
-            state.leases.history(), state.attempts.history(), state.leases.receiptCount());
+            state.leases.history(), state.attempts.history(), state.leases.receiptCount(),
+            state.expiries.last(), state.expiries.size());
     }
 
     private <T> T transact(Operation operation, Function<Transaction, T> body) throws IOException {
@@ -349,13 +384,14 @@ public final class Authority implements AutoCloseable {
             throw new IOException("authority is unavailable; reopen is required");
         }
         observedTime = Math.max(observedTime, clock.millis());
-        var tx = new Transaction(state.copy(), operation, observedTime);
+        long sequence = Math.addExact(journal.metadata().seq(), 1);
+        var tx = new Transaction(state.copy(), operation, observedTime, sequence);
         tx.sweep(operation != Operation.CAPACITY && operation != Operation.QUOTA);
         T result;
         try {
             result = body.apply(tx);
         } catch (ApiFailure | IllegalArgumentException failure) {
-            var maintenance = new Transaction(state.copy(), Operation.TICK, observedTime);
+            var maintenance = new Transaction(state.copy(), Operation.TICK, observedTime, sequence);
             maintenance.sweep(true);
             publish(maintenance);
             throw failure;
@@ -366,8 +402,11 @@ public final class Authority implements AutoCloseable {
 
     private void publish(Transaction tx) throws IOException {
         if (!tx.events.isEmpty()) {
+            if (tx.sequence != Math.addExact(journal.metadata().seq(), 1)) {
+                throw new IOException("transaction sequence changed before commit");
+            }
             try {
-                journal.append(new Batch(Math.addExact(journal.metadata().seq(), 1), tx.time, tx.operation, tx.events));
+                journal.append(new Batch(tx.sequence, tx.time, tx.operation, tx.events));
             } catch (IOException failure) {
                 unavailable = true;
                 throw failure;
@@ -386,16 +425,18 @@ public final class Authority implements AutoCloseable {
         private final AuthorityState state;
         private final Operation operation;
         private final long time;
+        private final long sequence;
         private final List<Event> events = new ArrayList<>();
 
-        private Transaction(AuthorityState state, Operation operation, long time) {
+        private Transaction(AuthorityState state, Operation operation, long time, long sequence) {
             this.state = state;
             this.operation = operation;
             this.time = time;
+            this.sequence = sequence;
         }
 
         void add(Event event) {
-            state.apply(time, operation, event);
+            state.apply(time, operation, event, new ExpiryCursor(sequence, events.size() + 1));
             events.add(event);
         }
 

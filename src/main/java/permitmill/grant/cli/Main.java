@@ -3,6 +3,8 @@ package permitmill.grant.cli;
 import permitmill.grant.Authority;
 import permitmill.grant.http.Json;
 import permitmill.grant.http.Representation;
+import permitmill.lease.ExpiryCursor;
+import permitmill.lease.ExpiryLog;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -39,6 +41,7 @@ public final class Main {
                                  [--offer-ms MILLIS] [--fixture-clock MILLIS]
                                  [--fixture-worker-delay MILLIS] [--fixture-fault OPERATION:BOUNDARY]
                 permitmill verify --journal PATH
+                permitmill expiries --journal PATH [--after CURSOR] [--limit N]
                 permitmill client --url URL [--token-file PATH] [--method GET|POST] [--form KEY=VALUE&...]
                 """);
             return 0;
@@ -47,9 +50,20 @@ public final class Main {
         return switch (args[0]) {
             case "serve" -> serve(options);
             case "verify" -> verify(options);
+            case "expiries" -> expiries(options);
             case "client" -> LocalClient.execute(options);
             default -> throw new IllegalArgumentException("unknown command: " + args[0]);
         };
+    }
+
+    private static int expiries(String[] args) throws IOException {
+        var options = Options.values(args, Set.of("journal", "after", "limit"));
+        var file = Path.of(Options.required(options, "journal"));
+        var after = ExpiryCursor.parse(options.get("after"));
+        int limit = options.containsKey("limit") ? (int) Options.number(options.get("limit"), "limit", 1, ExpiryLog.maxLimit())
+            : ExpiryLog.defaultLimit();
+        System.out.println(Json.stringify(Representation.expiries(Authority.inspectExpiries(file, after, limit))));
+        return 0;
     }
 
     private static int serve(String[] args) throws IOException, InterruptedException {

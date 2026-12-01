@@ -4,6 +4,8 @@ import permitmill.grant.Authority;
 import permitmill.grant.Offer;
 import permitmill.inventory.Ledger;
 import permitmill.journal.Journal;
+import permitmill.lease.ExpiryNotice;
+import permitmill.lease.ExpiryPage;
 import permitmill.lease.Lease;
 import permitmill.lease.Receipt;
 import permitmill.lease.Revocation;
@@ -72,7 +74,19 @@ public final class Representation {
         return object("now", audit.now(), "journal", journal(audit.journal()), "inventory", inventory(audit.inventory()),
             "quotas", quotas(audit.quotas()), "waiting", audit.waiting(), "offers", audit.offers().stream().map(Representation::offer).toList(),
             "leases", audit.leases().stream().map(Representation::lease).toList(),
-            "attempts", audit.attempts().stream().map(Representation::attempt).toList(), "receipts", audit.receipts());
+            "attempts", audit.attempts().stream().map(Representation::attempt).toList(), "receipts", audit.receipts(),
+            "expiryCursor", audit.expiryCursor().toString(), "expiries", audit.expiries());
+    }
+
+    public static Map<String, Object> expiries(ExpiryPage page) {
+        return object("after", page.after().toString(), "next", page.next().toString(), "more", page.more(),
+            "notices", page.notices().stream().map(Representation::expiry).toList());
+    }
+
+    public static Map<String, Object> expiry(ExpiryNotice notice) {
+        return object("cursor", notice.cursor().toString(), "term", notice.term(), "request", notice.request(),
+            "tenant", notice.tenant(), "expiresAt", notice.expiresAt(), "effectiveAt", notice.effectiveAt(),
+            "outcome", "EXPIRED");
     }
 
     public static Map<String, Object> journal(Journal.Metadata metadata) {
